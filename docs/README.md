@@ -32,6 +32,7 @@ Verified against application code on **2026-09-07**. For a bug, first read the [
 | Document | Use it for |
 |---|---|
 | [Local setup](reference/local-setup.md) | Setup commands, ports, development launcher, Docker, troubleshooting |
+| [Backend dependencies](reference/backend-dependencies.md) | Tested dependency snapshot, batched updates, SDK compatibility, and verification limits |
 | [Backend reference](../backend/README.md) | Environment variables, endpoint list, model/provider support |
 | [OpenAPI](reference/api-spec.yaml) | Generated HTTP paths and typed request schemas; legacy dict bodies have less detail |
 | [Error inventory](reference/error-codes.md) | Common status/message pairs and non-error outcomes |

@@ -4,7 +4,7 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
-import httpx
+import httpx2 as httpx
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult

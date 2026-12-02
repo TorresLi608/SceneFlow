@@ -1,7 +1,7 @@
 # BUG-20261022-chat-error-log-summary：聊天错误日志只保留 failed to chat
 
 - 首次记录：2026-10-22
-- 最近更新：2026-10-22
+- 最近更新：2026-12-02
 - 状态：已修复，流式/非流式日志查询和脱敏回归通过
 - 检索词：错误摘要、错误日志、failed to chat、CHAT_STREAM_FAILED、temperature、error_logs、record_http_error
 
@@ -36,3 +36,13 @@
 
 - 2026-10-22：根据两个界面截图核对流式写入和共享日志脱敏，新增安全诊断提取及回归。
 - 触发截图的上游限制由 [Fable 温度修复](2026-10-22-claude-fable-temperature.md) 处理；日志丢失原因是独立缺陷。
+
+### 2026-12-02：HTTPX2 提供方异常分类复发
+
+分批更新 OpenAI 3.62.2 / Anthropic 2.16.0 后，其默认 HTTP 层变为 HTTPX2。在临时数据库/媒体环境直接调用 `safe_error_reason(httpx2.ReadTimeout("private"))` 和 `safe_error_reason(httpx2.ConnectError("private"))`，修复前仅返回 `ReadTimeout` / `ConnectError`，丢失原本允许保留的超时/连接诊断。
+
+确认根因：共享 parser 的 `isinstance` 只识别 HTTPX 异常，而 HTTPX2 是另一组类型。调用方仍是 `record_http_error`、聊天流 catch 和公共 HTTP 异常处理器。现把 HTTPX2 TimeoutException/RequestError 加入对应分类，继续沿 cause/context 提取，不保存原始文本。`test_chat_error_logs` 对两套传输的超时、连接和 HTTP 状态做同样断言，SDK 响应 mock 改用原生 HTTPX2。
+
+已执行：候选环境的 `test_chat_error_logs`、`test_anthropic_usage`、`test_chat_final_answer`、`test_chat_model_temperature`、`test_gemini_video` 通过；后端全量 50 组中 49 组通过，仅既有旧库迁移失败；前端 `pnpm exec tsc --noEmit`、`pnpm lint` 通过。实际本地环境同步结果见 [依赖更新验证](../reference/backend-dependencies.md)。未调用真实提供方。
+
+本地 `.venv` 同步后，用独立媒体目录和 runner 的临时数据库再次执行以上五组以及 agent、图片/视频/文档、数据库与计费模块，共 13 组全部 PASS；`pip check`、全部 104 个约束版本核对及 `git diff --check` 通过。

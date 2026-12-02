@@ -13,11 +13,12 @@ WORKDIR /app/backend
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg gosu
+    && apt-get install -y --no-install-recommends ca-certificates ffmpeg gosu
 
-COPY requirements.txt ./
+COPY requirements.txt constraints.txt ./
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
-    pip install --requirement requirements.txt
+    pip install --upgrade --constraint constraints.txt pip setuptools \
+    && pip install --requirement requirements.txt
 
 COPY app ./app
 COPY migrations ./migrations

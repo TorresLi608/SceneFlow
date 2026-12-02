@@ -6,6 +6,7 @@ import tempfile
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import httpx2
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from sqlmodel import select
@@ -26,13 +27,14 @@ PRIVATE = "sk-secret private-chat https://provider.test/file?signature=private"
 
 def test_safe_error_facts() -> None:
     assert safe_error_reason(ValueError(f"{PRIVATE}: {CAUSE}; model output: {PRIVATE}")) == CAUSE
-    request = httpx.Request("POST", "https://provider.test")
-    assert safe_error_reason(httpx.ReadTimeout(PRIVATE, request=request)) == "upstream request timed out"
-    assert safe_error_reason(httpx.ConnectError(PRIVATE, request=request)) == "upstream connection failed"
-    error = httpx.HTTPStatusError(PRIVATE, request=request, response=httpx.Response(429))
-    assert safe_error_reason(error) == "upstream request failed (HTTP 429)"
+    for transport in (httpx, httpx2):
+        request = transport.Request("POST", "https://provider.test")
+        assert safe_error_reason(transport.ReadTimeout(PRIVATE, request=request)) == "upstream request timed out"
+        assert safe_error_reason(transport.ConnectError(PRIVATE, request=request)) == "upstream connection failed"
+        error = transport.HTTPStatusError(PRIVATE, request=request, response=transport.Response(429))
+        assert safe_error_reason(error) == "upstream request failed (HTTP 429)"
     from openai import BadRequestError
-    error = BadRequestError(PRIVATE, response=httpx.Response(400, request=request), body={"private": PRIVATE})
+    error = BadRequestError(PRIVATE, response=httpx2.Response(400, request=request), body={"private": PRIVATE})
     assert safe_error_reason(error) == "upstream request failed (HTTP 400)"
     wrapper = HTTPException(502, f"failed to chat: {PRIVATE}")
     wrapper.__cause__ = error

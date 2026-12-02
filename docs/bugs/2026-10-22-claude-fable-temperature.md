@@ -1,7 +1,7 @@
 # BUG-20261022-claude-fable-temperature：Fable 5 拒绝非默认 temperature
 
 - 首次记录：2026-10-22
-- 最近更新：2026-10-22
+- 最近更新：2026-12-02
 - 状态：已修复，模拟协议及相关回归通过；真实中转站待验证
 - 检索词：智能问答、claude-fable-5、temperature、non-default values、Sonnet 5.5、Anthropic、中转站
 
@@ -42,3 +42,9 @@ SCENEFLOW_PRIVATE_GENERATED_DIR="$check_dir/media" sh scripts/run_tests.sh test_
 
 - 2026-10-22：根据模型差异报错与截图，修复公共参数兼容。
 - 同次任务独立修复 [错误日志丢失具体原因](2026-10-22-chat-error-log-summary.md)。工具循环是 [另一根因](2026-10-22-chat-agent-tool-budget.md)，不由本修复处理。
+
+### 2026-12-02：原生 SDK 校验与 mock 更新
+
+新 Anthropic SDK 要求 HTTPX2 客户端，测试传输随之更新。langchain-anthropic 1.7.13 还使用 `startswith("claude-fable-5")` 做保留前缀校验，在发送前拒绝特意构造的 `claude-fable-50` 非默认温度。应用仍用较窄的正则，不把该假模型误当成 Fable 5；现在对两个原生地址在构造时断言 temperature 保留，对剩余 14 组出站 JSON 和主调用/补救流继续验证。没有绕过上游配置校验或放宽真实请求断言。
+
+候选环境 `test_chat_model_temperature`、`test_chat_final_answer`、`test_anthropic_usage`、`test_chat_error_logs` 及相关 agent/计费回归通过；全量候选套件 49/50，只有更新前既有的迁移模块失败。前端类型检查和 lint 通过。未实测真实提供方，SDK 自身的保留前缀限制属于当前兼容边界。详见 [依赖维护](../reference/backend-dependencies.md)。

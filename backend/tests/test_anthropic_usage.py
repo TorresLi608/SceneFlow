@@ -4,7 +4,7 @@ import asyncio
 import json
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.messages import HumanMessage
 

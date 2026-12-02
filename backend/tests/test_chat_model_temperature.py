@@ -4,7 +4,7 @@ import asyncio
 import json
 from unittest.mock import patch
 
-import httpx
+import httpx2 as httpx
 
 from app.llms.router import ModelRouter
 from app.services.agent_service import stream_chat_agent
@@ -51,6 +51,12 @@ def test_temperature_on_provider_wire() -> None:
             ("claude-fable-5", True), ("claude-fable-5-20261001", True),
             ("claude-sonnet-5.5", False), ("claude-fable-50", False),
         ):
+            if provider == "anthropic" and model_id == "claude-fable-50":
+                # Check our model-name boundary before the SDK's broader reserved-prefix
+                # validation, which rejects this deliberately fictitious model on invoke.
+                model = ModelRouter().chat_model(provider, "test", model_id, base_url, temperature=0.3)
+                assert model.temperature == 0.3
+                continue
             asyncio.run(check(provider, model_id, base_url, omitted))
 
 

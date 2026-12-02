@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 import httpx
+import httpx2
 from fastapi import HTTPException, Request
 from sqlalchemy import func, or_
 from sqlmodel import Session, select
@@ -43,9 +44,9 @@ def safe_error_reason(exc: BaseException) -> str:
         recursion = re.search(r"Recursion limit of (\d{1,6}) reached without hitting a stop condition", text)
         if recursion:
             return f"Agent step limit reached ({recursion[1]})"
-        if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        if isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException)):
             reason = "upstream request timed out"
-        elif isinstance(exc, (ConnectionError, httpx.RequestError)):
+        elif isinstance(exc, (ConnectionError, httpx.RequestError, httpx2.RequestError)):
             reason = "upstream connection failed"
         elif not isinstance(exc, HTTPException):
             status = getattr(exc, "status_code", None)

@@ -21,7 +21,10 @@ if (!existsSync(python)) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-const result = spawnSync(python, ["-m", "pip", "install", "-r", path.join(root, "backend", "requirements.txt")], {
-  stdio: "inherit",
-});
-process.exit(result.status ?? 1);
+for (const args of [
+  ["-m", "pip", "install", "--upgrade", "-c", path.join(root, "backend", "constraints.txt"), "pip", "setuptools"],
+  ["-m", "pip", "install", "-r", path.join(root, "backend", "requirements.txt")],
+]) {
+  const result = spawnSync(python, args, { stdio: "inherit" });
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}

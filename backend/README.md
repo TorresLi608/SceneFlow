@@ -9,12 +9,15 @@ Python 3.11; the repository's existing virtual environment is `backend/.venv`. F
 ```bash
 cd backend
 python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade -c constraints.txt pip setuptools
 .venv/bin/pip install -r requirements.txt
 # Copy .env.example to .env only if no local configuration exists yet.
 .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 ```
 
 From the root, `npm run install:backend` creates/installs the venv and `npm run dev:backend` starts it through `scripts/dev-backend.mjs`. That launcher terminates processes occupying `PORT` before starting; inspect the owner or use direct uvicorn on a free port. It forwards termination signals and cleans up its child. It does not enable uvicorn reload.
+
+The dependency snapshot was updated in three batches on **2026-12-02**. `requirements.txt` declares direct dependencies and loads `constraints.txt`, which pins the tested runtime closure and bootstrap tools for both local installs and Docker. OpenAI/Anthropic use HTTPX2; the application's HTTP calls and Gemini SDK use HTTPX. Docker installs system CA certificates for HTTPX2's trust store. Gemini stays on `google-genai 2.34.0` / `langchain-google-genai 4.4.3` because GenAI 3.6.1 rejects the existing Gemini Developer API video method. The official `volcengine-ark-runtime` package supplies the unchanged `volcenginesdkarkruntime` import. See [backend dependency maintenance](../docs/reference/backend-dependencies.md) for versions, replacement steps, and verification limits.
 
 `app/core/config.py` loads `backend/.env`; process environment takes precedence. Startup upgrades Alembic, seeds/enables the configured super admin, clears orphaned project/media busy flags, and starts the in-process job worker. Completed media survives startup cleanup; interrupted work is not resumed.
 

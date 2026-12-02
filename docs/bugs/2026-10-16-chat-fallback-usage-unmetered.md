@@ -1,7 +1,7 @@
 # BUG-20261016-chat-fallback-usage-unmetered：智能问答纯文本补救流未计量，有输出但输入/输出/花费为 0
 
 - 首次记录：2026-10-16
-- 最近更新：2026-10-16
+- 最近更新：2026-12-02
 - 状态：应用侧已修复并实测；中转站协议仍待其修复
 - 检索词：智能问答、输入 0、输出 0、花费为 0、token 为 0、有回复却计费为 0、纯文本补救、fallback to plain chat model stream、usage_metadata、agent_complete、record_usage、Claude、claude-sonnet、中转平台
 
@@ -69,3 +69,9 @@
 - 2026-10-16 追加现场证据：中转站 HTTP 200 正常返回正文，但只返回 `message_start` 的 `input_tokens=7`，缺少最终用量事件；应用修复了适配器丢弃开始用量的问题，并对不完整流发 warning。
 - 修复 [BUG-20260921-chat-repeat-previous-answer](2026-09-21-chat-repeat-previous-answer.md) 时新增纯文本补救（commit `0daac80`，2026-09-21），当时未同步加入计量；用量采集逻辑经 `85422ac` 重构迁入当前模块。
 - 关联：[BUG-20260921-chat-stream-busy-timeout-lag](2026-09-21-chat-stream-busy-timeout-lag.md)（同一计费链路的上一次缺陷）、[feature-billing](../design/feature-billing.md)、[feature-chat](../design/feature-chat.md)。
+
+### 2026-12-02：SDK 更新后的计费回归
+
+Anthropic 2.16.0 / langchain-anthropic 1.7.13 拒绝测试注入的旧 `httpx.AsyncClient`，改用原生 HTTPX2 mock。上游 `_make_message_chunk_from_anthropic_event` 仍明确丢弃 message_start usage，因此保留现有 MeteredChatAnthropic 逻辑，未移除应用计费修复。
+
+在候选环境执行 `test_anthropic_usage`、`test_agent_service`、`test_chat_final_answer`、`test_chat_agent_budget`、`test_chat_model_temperature`、`test_chat_balance`、`test_usage_service`，均通过；涵盖同步/异步、完整/不完整尾事件、缓存输入、并发隔离和纯文本补救累计计费。后端全量仍只有既有旧库迁移模块失败。没有重新调用付费模型或中转站，不能把本次 mock 验证解释为其协议缺口已修复。完整批次和验证范围见 [依赖维护](../reference/backend-dependencies.md)。

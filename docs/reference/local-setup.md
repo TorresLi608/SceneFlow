@@ -13,12 +13,15 @@ For a first setup:
 ```bash
 cd backend
 python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade -c constraints.txt pip setuptools
 .venv/bin/pip install -r requirements.txt
 test -f .env || cp .env.example .env
 .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
 ```
 
 For an existing checkout, reuse `.venv` and the local `.env`. Process environment overrides values loaded from `backend/.env`.
+
+`requirements.txt` loads the tested `constraints.txt` snapshot. The root install command and Docker also update pip/setuptools to that snapshot. When updating a pre-2026-12-02 environment, uninstall the old `volcengine-python-sdk` before installing the new requirements: it shares module files with `volcengine-ark-runtime`, so uninstalling it afterwards would delete the replacement's files. See [dependency maintenance](backend-dependencies.md).
 
 | Address | Purpose |
 |---|---|

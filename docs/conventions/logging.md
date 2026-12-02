@@ -63,6 +63,8 @@ Failures after a stream begins do not reach HTTP exception handlers. Chat's stre
 
 Super admins can inspect the records at **Admin -> Error logs** or `GET /api/admin/error-logs`. Search by request ID first; otherwise use route, project ID, or error code. The assistant receives the same read-only lookup in a super-admin chat. Read the [Bug history index](../bugs/README.md) first and open matching details before inspecting incident-specific logs or changing a shared parser/provider boundary. After the fix, update both the issue record and index with actual regression evidence.
 
+As of 2026-12-02, provider SDKs also use HTTPX2. The shared safe-error parser classifies both `httpx` and `httpx2` timeout/connection exceptions, including those nested in SDK cause chains, while retaining the same redaction rules.
+
 ## Frontend
 
 There is no logging framework and no log sink. Do not add `console.log` to shipped paths; surface problems through `resolveRequestError` and the page's existing toast/local-message pattern. `console.error` is acceptable in an error boundary or a stream `onError` handler where the user already sees a message.
