@@ -234,6 +234,7 @@ def _agent(config: dict[str, Any], session_id: str, image_config: dict[str, Any]
         config.get("baseUrl", ""),
         temperature=0.3,
         max_tokens=4096,
+        api_protocol=config.get("apiProtocol", "auto"),
     )
     return create_agent(
         model=model,
@@ -393,7 +394,7 @@ async def run_chat_agent(
     user_id: int | None = None,
 ) -> AgentResult:
     agent = _agent(config, session_id, image_config, user_id)
-    base_messages = _lc_messages(messages, config["provider"])
+    base_messages = _lc_messages(messages, config["provider"], api_protocol=config.get("apiProtocol", "auto"))
     base_count = len(base_messages)
     with get_usage_metadata_callback() as usage_callback:
         output = await agent.ainvoke(
@@ -436,7 +437,7 @@ async def stream_chat_agent(
     has_started_tools = False
     has_started_generation = False
 
-    base_messages = _lc_messages(messages, config["provider"])
+    base_messages = _lc_messages(messages, config["provider"], api_protocol=config.get("apiProtocol", "auto"))
     base_count = len(base_messages)
 
     yield {
@@ -594,6 +595,7 @@ async def stream_chat_agent(
             config.get("baseUrl", ""),
             temperature=0.3,
             max_tokens=4096,
+            api_protocol=config.get("apiProtocol", "auto"),
         )
         # The fallback stream is a real billed call, so meter it too. The agent-level
         # callback cannot see it, and a relay that dropped the tool-configured run's

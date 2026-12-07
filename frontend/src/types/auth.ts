@@ -106,6 +106,8 @@ export interface RedemptionHistoryResponse {
   pagination: Pagination;
 }
 
+export type ApiProtocol = "auto" | "chat_completions" | "responses" | "anthropic" | "gemini";
+
 export interface UserConfig extends ModelPricing {
   id: number;
   source: "user" | "official";
@@ -114,6 +116,7 @@ export interface UserConfig extends ModelPricing {
   purpose: ConfigPurpose;
   provider: string;
   baseUrl: string;
+  apiProtocol: ApiProtocol;
   modelSeries: string;
   model?: string;
   isActive: boolean;
@@ -147,6 +150,7 @@ export interface CreateUserConfigInput extends Partial<ModelPricing> {
   purpose: ConfigPurpose;
   provider: string;
   baseUrl?: string;
+  apiProtocol?: ApiProtocol;
   modelSeries: string;
   apiKey: string;
   isActive: boolean;
@@ -161,6 +165,7 @@ export interface UpdateUserConfigInput extends Partial<ModelPricing> {
   purpose?: ConfigPurpose;
   provider?: string;
   baseUrl?: string;
+  apiProtocol?: ApiProtocol;
   modelSeries?: string;
   apiKey?: string;
   isActive?: boolean;

@@ -380,6 +380,7 @@ async def breakdown_episode(
             breakdown_service.system_prompt(),
             user_prompt,
             config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
         record_usage(user_id, config, f"script_breakdown_{body.target}", started_at, result.usage)
 

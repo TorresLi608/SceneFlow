@@ -10,7 +10,7 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, select
 
 from app.core.security import decrypt, encrypt
-from app.llms.router import pick_model
+from app.llms.router import API_PROTOCOLS, pick_model
 from app.models import ModelConfig, Project, UserOfficialConfigDefault
 
 
@@ -363,6 +363,12 @@ def validate_config_fields(purpose: str, provider: str, model: str, base_url: st
         raise HTTPException(400, "general/script purpose requires modelSeries")
 
 
+def normalize_api_protocol(value: Any) -> str:
+    if not isinstance(value, str) or value not in API_PROTOCOLS:
+        raise HTTPException(400, "apiProtocol must be one of auto/chat_completions/responses/anthropic/gemini")
+    return value
+
+
 def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | None = None) -> dict[str, Any]:
     current_api_key = decrypt(current.encrypted_key) if current else ""
     purpose = normalize_purpose(str(payload.get("purpose", current.purpose if current else "")))
@@ -370,6 +376,14 @@ def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | Non
     base_url = normalize_base_url(str(payload.get("baseUrl", (current.base_url or "") if current else "")))
     model_value = payload.get("modelSeries") or payload.get("model") or ((current.model_name or "") if current else "")
     model = normalize_model(provider, str(model_value))
+    api_protocol = normalize_api_protocol(
+        payload.get("apiProtocol") if payload.get("apiProtocol") is not None else (current.api_protocol if current else "auto")
+    )
+    if purpose not in {"general", "script"}:
+        if payload.get("apiProtocol") is None and current and purpose != current.purpose:
+            api_protocol = "auto"
+        elif api_protocol != "auto":
+            raise HTTPException(400, "apiProtocol only applies to general/script purpose")
     if "apiKey" in payload:
         api_key = str(payload["apiKey"]).strip()
     elif current:
@@ -403,6 +417,7 @@ def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | Non
         "purpose": purpose,
         "provider": provider,
         "base_url": base_url,
+        "api_protocol": api_protocol,
         "model": model,
         "api_key": api_key,
         "image_max_reference_images": image_max_reference_images,
@@ -420,6 +435,7 @@ def config_create_fields(payload: dict[str, Any], normalized: dict[str, Any]) ->
         "purpose": normalized["purpose"],
         "provider": normalized["provider"],
         "base_url": normalized["base_url"],
+        "api_protocol": normalized["api_protocol"],
         "model_name": normalized["model"],
         "encrypted_key": encrypt(normalized["api_key"]),
         "is_active": 1 if payload.get("isActive") else 0,
@@ -441,6 +457,8 @@ def config_update_fields(payload: dict[str, Any], current: ModelConfig, normaliz
         updates["provider"] = normalized["provider"]
     if "baseUrl" in payload:
         updates["base_url"] = normalized["base_url"]
+    if payload.get("apiProtocol") is not None or ("purpose" in payload and normalized["purpose"] != current.purpose):
+        updates["api_protocol"] = normalized["api_protocol"]
     if any(key in payload for key in ("modelSeries", "model")):
         updates["model_name"] = normalized["model"]
     if "apiKey" in payload:
@@ -491,6 +509,7 @@ def _model_config(config: ModelConfig | None, purpose: str, stage: str, source: 
         "model": model,
         "apiKey": api_key,
         "baseUrl": base_url,
+        "apiProtocol": config.api_protocol,
         "source": source,
         "configId": config.id if source == "user" else None,
         "officialConfigId": config.id if source == "official" else None,

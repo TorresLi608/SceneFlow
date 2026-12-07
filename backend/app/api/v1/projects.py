@@ -887,6 +887,7 @@ async def parse_project(project_id: str, body: ParseProjectRequest, user_id: int
             body.model or config["model"],
             styled_script,
             config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         logger.warning("script parse failed project=%s: %s", project_id, exc)
@@ -984,6 +985,7 @@ async def optimize_project(project_id: str, body: OptimizeProjectRequest, user_i
             body.model or config["model"],
             styled_script,
             config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         logger.warning("script optimize failed project=%s: %s", project_id, exc)

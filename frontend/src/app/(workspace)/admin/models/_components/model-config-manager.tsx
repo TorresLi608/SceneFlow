@@ -52,10 +52,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -79,7 +81,15 @@ import {
   providerOptions,
 } from "@/lib/model-providers";
 import { useUserStore } from "@/store/user-store";
-import type { ConfigPurpose, UserConfig, VideoCapabilities } from "@/types/auth";
+import type { ApiProtocol, ConfigPurpose, UserConfig, VideoCapabilities } from "@/types/auth";
+
+const apiProtocolLabels = {
+  auto: "settings.apiProtocolAuto",
+  chat_completions: "settings.apiProtocolChatCompletions",
+  responses: "settings.apiProtocolResponses",
+  anthropic: "settings.apiProtocolAnthropic",
+  gemini: "settings.apiProtocolGemini",
+} as const;
 
 const videoQualityOptions: VideoCapabilities["qualities"] = [
   "480p",
@@ -370,6 +380,7 @@ export function ModelConfigManager() {
   const [provider, setProvider] = useState(defaultOption.value);
   const [connectionMode, setConnectionMode] = useState<ConnectionMode>("direct");
   const [baseUrl, setBaseUrl] = useState(defaultOption.baseUrl ?? "");
+  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>("auto");
   const [modelSeries, setModelSeries] = useState(defaultOption.modelSeries);
   const [apiKey, setApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
@@ -476,12 +487,15 @@ export function ModelConfigManager() {
   const pageRows = filteredRows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const options = providerOptions[purpose];
   const isRelay = isRelayConnection(provider, connectionMode);
+  const effectiveApiProtocol: ApiProtocol =
+    purpose === "general" || purpose === "script" ? apiProtocol : "auto";
   const usesKnownModelList =
-    ["edge", "system"].includes(provider) ||
-    (provider === "qwen" &&
-      (!baseUrl.trim() || baseUrl.trim() === "https://dashscope.aliyuncs.com/api/v1")) ||
-    (provider === "doubao" &&
-      (!baseUrl.trim() || baseUrl.trim() === "https://ark.cn-beijing.volces.com/api/v3"));
+    effectiveApiProtocol === "auto" &&
+    (["edge", "system"].includes(provider) ||
+      (provider === "qwen" &&
+        (!baseUrl.trim() || baseUrl.trim() === "https://dashscope.aliyuncs.com/api/v1")) ||
+      (provider === "doubao" &&
+        (!baseUrl.trim() || baseUrl.trim() === "https://ark.cn-beijing.volces.com/api/v3")));
   const isMutating = (isSuperAdmin && officialQuery.isLoading) || userQuery.isLoading;
 
   const refreshConfigs = async () => {
@@ -501,6 +515,7 @@ export function ModelConfigManager() {
     setProvider(option.value);
     setConnectionMode("direct");
     setBaseUrl(option.baseUrl ?? "");
+    setApiProtocol("auto");
     setModelSeries(option.modelSeries);
     setApiKey("");
     setShowApiKey(false);
@@ -542,6 +557,7 @@ export function ModelConfigManager() {
     setName(config.name);
     setDescription(config.description);
     setPurpose(config.purpose);
+    setApiProtocol(config.apiProtocol ?? "auto");
     setProvider(config.provider);
     const mode = connectionModeFromConfig(config);
     setConnectionMode(mode);
@@ -568,6 +584,7 @@ export function ModelConfigManager() {
     const option = providerOption(value, provider) ?? defaultProviderOption(value);
     const mode = option.value === "custom" ? "relay" : connectionMode;
     setPurpose(value);
+    setApiProtocol("auto");
     setProvider(option.value);
     setName(providerLabel(option.value, t));
     setConnectionMode(mode);
@@ -585,6 +602,7 @@ export function ModelConfigManager() {
     const option = providerOption(purpose, value) ?? defaultProviderOption(purpose);
     const mode = value === "custom" ? "relay" : "direct";
     setProvider(value);
+    setApiProtocol("auto");
     setName(providerLabel(option.value, t));
     setConnectionMode(mode);
     setBaseUrl(baseUrlForConnection(purpose, value, mode));
@@ -610,7 +628,12 @@ export function ModelConfigManager() {
       if (isRelay && !baseUrl.trim()) {
         throw new Error(t("admin.enterRelayBaseUrl"));
       }
-      return discoverModelsAction({ provider, baseUrl: baseUrl.trim(), apiKey: apiKey.trim() });
+      return discoverModelsAction({
+        provider,
+        baseUrl: baseUrl.trim(),
+        apiKey: apiKey.trim(),
+        apiProtocol: effectiveApiProtocol,
+      });
     },
     onSuccess: ({ models }) => {
       setModelOptions(models);
@@ -668,6 +691,7 @@ export function ModelConfigManager() {
         purpose,
         provider,
         baseUrl: baseUrl.trim(),
+        apiProtocol: effectiveApiProtocol,
         modelSeries: modelSeries.trim(),
         apiKey: apiKey.trim() || undefined,
         isActive: isDefault,
@@ -1305,6 +1329,34 @@ export function ModelConfigManager() {
                 </div>
               </div>
             </div>
+
+            {purpose === "general" || purpose === "script" ? (
+              <FieldGroup>
+                <Field>
+                  <FieldLabel htmlFor="adminConfigApiProtocol">{t("settings.apiProtocol")}</FieldLabel>
+                  <Select
+                    value={apiProtocol}
+                    items={Object.entries(apiProtocolLabels).map(([value, key]) => ({ value, label: t(key) }))}
+                    onValueChange={(value) => {
+                      if (value) setApiProtocol(value as ApiProtocol);
+                      setModelOptions([]);
+                    }}
+                  >
+                    <SelectTrigger id="adminConfigApiProtocol" aria-describedby="adminConfigApiProtocolHint" className="w-full">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        {Object.entries(apiProtocolLabels).map(([value, key]) => (
+                          <SelectItem key={value} value={value} label={t(key)}>{t(key)}</SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                  <FieldDescription id="adminConfigApiProtocolHint">{t("settings.apiProtocolHint")}</FieldDescription>
+                </Field>
+              </FieldGroup>
+            ) : null}
 
             {/* 模块 2: 连接凭证与模型系列 */}
             <div className="space-y-3 rounded-2xl border border-border/70 bg-card/40 p-4">
@@ -1956,6 +2008,11 @@ export function ModelConfigManager() {
 
           {viewingConfig ? (
             <div className="p-5 space-y-3.5 text-xs">
+              {viewingConfig.purpose === "general" || viewingConfig.purpose === "script" ? (
+                <p className="text-muted-foreground">
+                  {t("settings.apiProtocol")}: {t(apiProtocolLabels[viewingConfig.apiProtocol ?? "auto"] ?? apiProtocolLabels.auto)}
+                </p>
+              ) : null}
               <div className={cn("grid gap-2.5", isSuperAdmin ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-3")}>
                 <div className="rounded-xl border border-border/60 bg-muted/20 p-2.5">
                   <span className="text-[11px] text-muted-foreground block">{t("settings.purpose")}</span>

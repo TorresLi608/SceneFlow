@@ -65,6 +65,7 @@ def config_json(config: ModelConfig) -> dict[str, Any]:
         "purpose": config.purpose,
         "provider": normalize_provider(config.provider),
         "baseUrl": config.base_url or "",
+        "apiProtocol": config.api_protocol,
         "modelSeries": config.model_name or "",
         "model": config.model_name or "",
         "isActive": bool(config.is_active),

@@ -943,6 +943,7 @@ paths:
       tags:
       - admin
       summary: Create Default Model
+      description: Create an official model configuration, with optional text apiProtocol (default auto).
       operationId: create_default_model_api_admin_default_models_post
       parameters:
       - name: authorization
@@ -1062,6 +1063,7 @@ paths:
       tags:
       - admin
       summary: Update Default Model
+      description: Update an official configuration; omitted/null apiProtocol preserves its text protocol.
       operationId: update_default_model_api_admin_default_models__config_id__patch
       parameters:
       - name: config_id
@@ -1449,6 +1451,8 @@ paths:
       tags:
       - settings
       summary: Create Config
+      description: 'Create a model configuration. Text configs accept apiProtocol: auto (default), chat_completions,
+        responses, anthropic or gemini.'
       operationId: create_config_api_settings_keys_post
       parameters:
       - name: authorization
@@ -1487,6 +1491,7 @@ paths:
       tags:
       - settings
       summary: Discover Models
+      description: Discover models using provider, baseUrl, apiKey and optional apiProtocol (default auto).
       operationId: discover_models_api_settings_models_post
       parameters:
       - name: authorization
@@ -1563,6 +1568,8 @@ paths:
       tags:
       - settings
       summary: Update Config
+      description: Update a model configuration. Omitted/null apiProtocol preserves the saved text protocol;
+        auto restores existing routing.
       operationId: update_config_api_settings_keys__config_id__patch
       parameters:
       - name: config_id
