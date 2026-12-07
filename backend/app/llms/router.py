@@ -41,6 +41,7 @@ CHAT_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
     "grok": "https://api.x.ai/v1",
 }
+API_PROTOCOLS = {"auto", "chat_completions", "responses", "anthropic", "gemini"}
 GEMINI_IMAGE_BASE_URL = "https://generativelanguage.googleapis.com"
 QWEN_MEDIA_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
 GROK_BASE_URL = "https://api.x.ai/v1"
@@ -179,6 +180,14 @@ def _is_native_gemini_url(base_url: str = "") -> bool:
         return True
     parsed = urlparse(base_url.strip())
     return (parsed.hostname or "").lower() in {"generativelanguage.googleapis.com", "ai.google.dev"}
+
+
+def _gemini_native_options(base_url: str) -> dict[str, Any]:
+    base = (base_url.strip().rstrip("/") or GEMINI_IMAGE_BASE_URL).removesuffix("/openai")
+    version = urlparse(base).path.rsplit("/", 1)[-1]
+    if version in {"v1", "v1beta", "v1beta1"}:
+        return {"base_url": base.rsplit("/", 1)[0], "api_version": version}
+    return {"base_url": base}
 
 
 def _is_native_gemini_image_url(base_url: str = "") -> bool:
@@ -358,9 +367,11 @@ def _lc_content(content: Any, provider: str) -> Any:
     return parts
 
 
-def _lc_messages(messages: list[dict[str, Any]], provider: str = "") -> list[BaseMessage]:
+def _lc_messages(messages: list[dict[str, Any]], provider: str = "", api_protocol: str = "auto") -> list[BaseMessage]:
     result: list[BaseMessage] = []
     provider = provider.strip().lower()
+    if api_protocol != "auto":
+        provider = "anthropic" if api_protocol == "anthropic" else ""
     for message in messages:
         role = (message.get("role") or "user").strip().lower()
         content = _lc_content(message.get("content"), provider)
@@ -412,11 +423,17 @@ def _completion_text(response: Any) -> str:
 def _reasoning_text(content: Any, additional_kwargs: dict[str, Any] | None = None) -> str:
     parts = [str((additional_kwargs or {}).get("reasoning_content") or (additional_kwargs or {}).get("reasoning") or "")]
     if isinstance(content, list):
-        parts.extend(
-            str(item.get("thinking") or item.get("reasoning") or item.get("text") or item.get("content") or "")
-            for item in content
-            if isinstance(item, dict) and item.get("type") in {"reasoning", "reasoning_content", "thinking"}
-        )
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") not in {"reasoning", "reasoning_content", "thinking"}:
+                continue
+            direct = item.get("thinking") or item.get("reasoning") or item.get("text") or item.get("content")
+            if direct:
+                parts.append(str(direct))
+                continue
+            # OpenAI Responses API reasoning blocks carry summary entries with {type: "summary_text", text: "..."}.
+            summary = item.get("summary")
+            if isinstance(summary, list):
+                parts.extend(str(entry.get("text") or "") for entry in summary if isinstance(entry, dict))
     return "".join(parts)
 
 
@@ -511,32 +528,43 @@ def _qwen_image_size(aspect_ratio: str, resolution: str, has_images: bool, model
 
 
 class ModelRouter:
-    def chat_model(self, provider: str, api_key: str, model: str, base_url: str = "", **kwargs: Any) -> Any:
+    def chat_model(self, provider: str, api_key: str, model: str, base_url: str = "", *, api_protocol: str = "auto", **kwargs: Any) -> Any:
         provider = provider.strip().lower()
+        if api_protocol not in API_PROTOCOLS:
+            raise ValueError("invalid apiProtocol")
         model = pick_model(provider, model)
         # Fable 5 endpoints can reject non-default sampling temperatures.
         # Omit it for both native Anthropic and OpenAI-compatible relay calls.
         if re.fullmatch(r"claude-fable-5(?:[-.][a-z0-9.-]+)?", model.lower()):
             kwargs.pop("temperature", None)
-        if provider == "anthropic":
+        if api_protocol == "anthropic" or (api_protocol == "auto" and provider == "anthropic"):
+            if api_protocol == "anthropic":
+                base_url = base_url.strip().rstrip("/").removesuffix("/v1")
             if "max_tokens" in kwargs:
                 kwargs["max_tokens_to_sample"] = kwargs.pop("max_tokens")
             return MeteredChatAnthropic(
                 model_name=model,
                 api_key=api_key.strip(),
-                base_url=base_url_for(provider, base_url) if base_url.strip() else None,
+                base_url=base_url_for("anthropic", base_url) if base_url.strip() else None,
                 timeout=GENERATION_TIMEOUT_SECONDS,
                 max_retries=1,
                 **kwargs,
             )
-        if provider == "gemini" and _is_native_gemini_url(base_url):
+        if api_protocol == "gemini" or (api_protocol == "auto" and provider == "gemini" and _is_native_gemini_url(base_url)):
+            native_kwargs = dict(kwargs) if api_protocol == "gemini" else {}
+            native_kwargs.pop("temperature", None)
+            native_kwargs.pop("stream_usage", None)
             return ChatGoogleGenerativeAI(
                 model=model,
                 google_api_key=api_key.strip(),
                 temperature=kwargs.get("temperature", 0.3),
                 max_retries=2,
                 timeout=GENERATION_TIMEOUT_SECONDS,
+                **(_gemini_native_options(base_url) if api_protocol == "gemini" else {}),
+                **native_kwargs,
             )
+        if api_protocol in {"chat_completions", "responses"}:
+            kwargs["use_responses_api"] = api_protocol == "responses"
         compatible_base_url = gemini_openai_base_url(base_url) if provider == "gemini" else base_url_for(provider, base_url)
         stream_usage = kwargs.pop("stream_usage", True)
         return ChatOpenAI(
@@ -550,12 +578,20 @@ class ModelRouter:
             **kwargs,
         )
 
-    async def list_models(self, provider: str, api_key: str, base_url: str = "") -> list[str]:
+    async def list_models(self, provider: str, api_key: str, base_url: str = "", *, api_protocol: str = "auto") -> list[str]:
         provider = provider.strip().lower()
-        if provider == "anthropic":
+        if api_protocol not in API_PROTOCOLS:
+            raise ValueError("invalid apiProtocol")
+        if api_protocol == "gemini":
+            async with genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(timeout=20_000, **_gemini_native_options(base_url))).aio as client:
+                response = await client.models.list()
+                return sorted({str(item.name).removeprefix("models/") async for item in response if item.name})
+        if api_protocol == "anthropic" or (api_protocol == "auto" and provider == "anthropic"):
+            if api_protocol == "anthropic":
+                base_url = base_url.strip().rstrip("/").removesuffix("/v1")
             async with AsyncAnthropic(
                 api_key=api_key.strip(),
-                base_url=base_url_for(provider, base_url) if base_url.strip() else None,
+                base_url=base_url_for("anthropic", base_url) if base_url.strip() else None,
                 timeout=20,
                 max_retries=1,
             ) as client:
@@ -570,17 +606,17 @@ class ModelRouter:
                 response = await client.models.list()
         return sorted({str(item.id).strip() for item in response.data if str(item.id).strip()})
 
-    async def validate_chat_model(self, provider: str, api_key: str, model: str, base_url: str = "") -> None:
-        response = await self.chat(provider, api_key, model, [{"role": "user", "content": "reply with ok"}], base_url)
+    async def validate_chat_model(self, provider: str, api_key: str, model: str, base_url: str = "", *, api_protocol: str = "auto") -> None:
+        response = await self.chat(provider, api_key, model, [{"role": "user", "content": "reply with ok"}], base_url, api_protocol=api_protocol)
         if not response:
             raise ValueError("empty content from provider")
 
-    async def parse_script(self, provider: str, api_key: str, model: str, script: str, base_url: str = "") -> ParseResult:
+    async def parse_script(self, provider: str, api_key: str, model: str, script: str, base_url: str = "", *, api_protocol: str = "auto") -> ParseResult:
         script = script.strip()
         if not script:
             raise ValueError("script is empty")
 
-        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.2)
+        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.2, api_protocol=api_protocol)
         llm = _json_model(llm, provider)
         with get_usage_metadata_callback() as usage_callback:
             response = await llm.ainvoke(
@@ -588,7 +624,8 @@ class ModelRouter:
                     [
                         {"role": "system", "content": SCRIPT_PARSE_SYSTEM},
                         {"role": "user", "content": SCRIPT_PARSE_INSTRUCTION + script},
-                    ]
+                    ],
+                    api_protocol=api_protocol, provider=provider,
                 )
             )
 
@@ -620,6 +657,8 @@ class ModelRouter:
         user: str,
         base_url: str = "",
         limit: int = 40,
+        *,
+        api_protocol: str = "auto",
     ) -> BreakdownResult:
         """Split a script into shots carrying both the frame and the motion.
 
@@ -634,11 +673,11 @@ class ModelRouter:
 
         provider_name = provider.strip().lower()
         usage: dict[str, int] = {}
-        if provider_name == "anthropic":
-            llm = self.chat_model(provider, api_key, model, base_url, temperature=0.3, max_tokens=8192)
+        if api_protocol == "anthropic" or (api_protocol == "auto" and provider_name == "anthropic"):
+            llm = self.chat_model(provider, api_key, model, base_url, temperature=0.3, max_tokens=8192, api_protocol=api_protocol)
             with get_usage_metadata_callback() as usage_callback:
                 response = await llm.ainvoke(
-                    _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}])
+                    _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}], api_protocol=api_protocol, provider=provider)
                 )
                 usage = aggregate_token_usage(usage_callback.usage_metadata)
             text = _content_text(response.content)
@@ -649,11 +688,12 @@ class ModelRouter:
             # Gemini's OpenAI compatibility layer streams normal text correctly, while its
             # structured-response adapter may manufacture a null tool/message object.
             llm = self.chat_model(
-                provider, api_key, model, base_url, temperature=0.3, max_tokens=8192, stream_usage=False
+                provider, api_key, model, base_url, temperature=0.3, max_tokens=8192, stream_usage=False,
+                api_protocol=api_protocol,
             )
             with get_usage_metadata_callback() as usage_callback:
                 response = await llm.ainvoke(
-                    _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}], provider)
+                    _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}], provider, api_protocol=api_protocol)
                 )
                 usage = aggregate_token_usage(usage_callback.usage_metadata)
             text = _content_text(getattr(response, "content", response))
@@ -706,12 +746,12 @@ class ModelRouter:
             raise ValueError("no shots in breakdown output")
         return BreakdownResult(shots=shots, usage=usage)
 
-    async def optimize_script(self, provider: str, api_key: str, model: str, script: str, base_url: str = "") -> OptimizeResult:
+    async def optimize_script(self, provider: str, api_key: str, model: str, script: str, base_url: str = "", *, api_protocol: str = "auto") -> OptimizeResult:
         script = script.strip()
         if not script:
             raise ValueError("script is empty")
 
-        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.3)
+        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.3, api_protocol=api_protocol)
         llm = _json_model(llm, provider)
         with get_usage_metadata_callback() as usage_callback:
             response = await llm.ainvoke(
@@ -719,7 +759,8 @@ class ModelRouter:
                     [
                         {"role": "system", "content": SCRIPT_POLISH_SYSTEM},
                         {"role": "user", "content": "请打磨下面的剧本：\n" + script},
-                    ]
+                    ],
+                    api_protocol=api_protocol, provider=provider,
                 )
             )
         payload = _json_object(_content_text(response.content))
@@ -746,6 +787,8 @@ class ModelRouter:
         base_url: str = "",
         temperature: float = 0.4,
         max_tokens: int = 2048,
+        *,
+        api_protocol: str = "auto",
     ) -> TextResult:
         """One system+user turn in, plain prose out.
 
@@ -757,10 +800,10 @@ class ModelRouter:
         user = user.strip()
         if not user:
             raise ValueError("prompt is empty")
-        llm = self.chat_model(provider, api_key, model, base_url, temperature=temperature, max_tokens=max_tokens)
+        llm = self.chat_model(provider, api_key, model, base_url, temperature=temperature, max_tokens=max_tokens, api_protocol=api_protocol)
         with get_usage_metadata_callback() as usage_callback:
             response = await llm.ainvoke(
-                _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}])
+                _lc_messages([{"role": "system", "content": system}, {"role": "user", "content": user}], api_protocol=api_protocol, provider=provider)
             )
         text = _content_text(response.content).strip()
         if not text:
@@ -770,9 +813,9 @@ class ModelRouter:
             usage = aggregate_token_usage(response.usage_metadata)
         return TextResult(text=text, usage=usage)
 
-    async def chat(self, provider: str, api_key: str, model: str, messages: list[dict[str, Any]], base_url: str = "") -> str:
+    async def chat(self, provider: str, api_key: str, model: str, messages: list[dict[str, Any]], base_url: str = "", *, api_protocol: str = "auto") -> str:
         content = ""
-        async for chunk in self.chat_stream(provider, api_key, model, messages, base_url):
+        async for chunk in self.chat_stream(provider, api_key, model, messages, base_url, api_protocol=api_protocol):
             if chunk["type"] == "content_delta":
                 content += chunk["content"]
         content = content.strip()
@@ -780,9 +823,9 @@ class ModelRouter:
             raise ValueError("empty content from provider")
         return content
 
-    async def chat_stream(self, provider: str, api_key: str, model: str, messages: list[dict[str, Any]], base_url: str = ""):
-        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.4, max_tokens=2048)
-        async for chunk in llm.astream(_lc_messages(messages, provider)):
+    async def chat_stream(self, provider: str, api_key: str, model: str, messages: list[dict[str, Any]], base_url: str = "", *, api_protocol: str = "auto"):
+        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.4, max_tokens=2048, api_protocol=api_protocol)
+        async for chunk in llm.astream(_lc_messages(messages, provider, api_protocol=api_protocol)):
             reasoning = _reasoning_text(chunk.content, chunk.additional_kwargs)
             content = _content_text(chunk.content)
             if reasoning:
@@ -790,8 +833,8 @@ class ModelRouter:
             if content:
                 yield {"type": "content_delta", "content": content}
 
-    async def summarize_context(self, provider: str, api_key: str, model: str, context: str, base_url: str = "") -> str:
-        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.1, max_tokens=4096)
+    async def summarize_context(self, provider: str, api_key: str, model: str, context: str, base_url: str = "", *, api_protocol: str = "auto") -> str:
+        llm = self.chat_model(provider, api_key, model, base_url, temperature=0.1, max_tokens=4096, api_protocol=api_protocol)
         response = await llm.ainvoke(
             _lc_messages(
                 [
@@ -800,7 +843,8 @@ class ModelRouter:
                         "content": "Compress the conversation into a durable memory summary. Preserve user goals, decisions, constraints, unresolved tasks, and important facts. Do not answer the user.",
                     },
                     {"role": "user", "content": context},
-                ]
+                ],
+                api_protocol=api_protocol, provider=provider,
             )
         )
         summary = _content_text(response.content).strip()

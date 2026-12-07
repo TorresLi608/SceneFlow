@@ -572,6 +572,7 @@ async def update_model_config(
 
 @router.post("/default-models", status_code=201)
 async def create_default_model(payload: dict[str, Any], _: int = Depends(current_super_admin_id)) -> dict[str, Any]:
+    """Create an official model configuration, with optional text apiProtocol (default auto)."""
     normalized = normalize_config_payload(payload)
     if normalized["api_key"] or payload.get("isEnabled", True) or payload.get("isActive"):
         validate_api_key(normalized["provider"], normalized["api_key"])
@@ -610,6 +611,7 @@ async def create_default_model(payload: dict[str, Any], _: int = Depends(current
 
 @router.patch("/default-models/{config_id}")
 async def update_default_model(config_id: int, payload: dict[str, Any], _: int = Depends(current_super_admin_id)) -> dict[str, Any]:
+    """Update an official configuration; omitted/null apiProtocol preserves its text protocol."""
     with db() as session:
         config = session.exec(
             select(ModelConfig).where(

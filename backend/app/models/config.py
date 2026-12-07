@@ -31,6 +31,7 @@ class ModelConfig(SQLModel, table=True):
     name: str | None = None
     description: str | None = None
     base_url: str | None = None
+    api_protocol: str = Field(default="auto", sa_column_kwargs={"server_default": text("'auto'")})
     pricing_multiplier: float | None = Field(default=1, sa_column_kwargs={"server_default": text("1")})
     input_price_per_million: float | None = Field(default=0, sa_column_kwargs={"server_default": text("0")})
     output_price_per_million: float | None = Field(default=0, sa_column_kwargs={"server_default": text("0")})

@@ -269,6 +269,7 @@ async def optimize_prompt(
             SYSTEM_PROMPTS[body.kind],
             user_prompt,
             config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         logger.warning("prompt optimize failed user=%s kind=%s: %s", user_id, body.kind, exc)

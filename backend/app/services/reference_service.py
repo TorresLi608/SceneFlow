@@ -335,6 +335,7 @@ async def draft_prompt(
             system,
             user_text,
             config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         logger.warning("%s prompt drafting failed user=%s: %s", usage_kind, user_id, exc)

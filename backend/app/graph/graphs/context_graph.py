@@ -144,6 +144,7 @@ async def _compress_context(
         config["model"],
         _format_history(summary, old_messages),
         config.get("baseUrl", ""),
+        api_protocol=config.get("apiProtocol", "auto"),
     )
     session.execute(
         update(ChatSession)

@@ -36,7 +36,7 @@ def _row_chat_config(config: ModelConfig | None, config_id: int | None = None, o
     api_key = decrypt(config.encrypted_key).strip()
     if not api_key:
         raise HTTPException(400, "config missing API key")
-    return {"provider": provider, "model": model, "apiKey": api_key, "baseUrl": base_url, "configId": config_id, "officialConfigId": official_config_id}
+    return {"provider": provider, "model": model, "apiKey": api_key, "baseUrl": base_url, "apiProtocol": config.api_protocol, "configId": config_id, "officialConfigId": official_config_id}
 
 
 def _active_chat_config(session: Session, user_id: int) -> dict[str, Any]:

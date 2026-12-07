@@ -11,7 +11,7 @@ from app.core.database import db
 from app.api.deps import current_user_id
 from app.models import ModelConfig, UserOfficialConfigDefault
 from app.schemas.serializers import config_json, official_config_json
-from app.services.config_service import VIDEO_MODEL_CAPABILITIES, config_api_key, config_create_fields, config_update_fields, default_video_capabilities, normalize_base_url, normalize_config_payload, normalize_provider, validate_api_key
+from app.services.config_service import VIDEO_MODEL_CAPABILITIES, config_api_key, config_create_fields, config_update_fields, default_video_capabilities, normalize_api_protocol, normalize_base_url, normalize_config_payload, normalize_provider, validate_api_key
 from app.llms.registry import models
 from app.services.usage_service import normalize_pricing, pricing_snapshot, pricing_updates
 from app.utils.common import now
@@ -114,11 +114,14 @@ def list_configs(user_id: int = Depends(current_user_id)) -> dict[str, Any]:
 
 @router.post("/models")
 async def discover_models(payload: dict[str, Any], _: int = Depends(current_user_id)) -> dict[str, list[str]]:
+    """Discover models using provider, baseUrl, apiKey and optional apiProtocol (default auto)."""
     provider = normalize_provider(str(payload.get("provider", "")))
+    raw_api_protocol = payload.get("apiProtocol")
+    api_protocol = normalize_api_protocol("auto" if raw_api_protocol is None else raw_api_protocol)
     base_url = normalize_base_url(str(payload.get("baseUrl", "")))
     api_key = str(payload.get("apiKey", "")).strip()
     known_models = KNOWN_MODELS.get(provider)
-    if known_models and (
+    if api_protocol == "auto" and known_models and (
         provider in {"edge", "system"}
         or not base_url
         or (provider == "qwen" and base_url == QWEN_NATIVE_MEDIA_BASE_URL)
@@ -132,7 +135,7 @@ async def discover_models(payload: dict[str, Any], _: int = Depends(current_user
     if not 8 <= len(api_key) <= 512:
         raise HTTPException(400, "apiKey length must be between 8 and 512")
     try:
-        model_names = await models.list_models(provider, api_key, base_url)
+        model_names = await models.list_models(provider, api_key, base_url, **({"api_protocol": api_protocol} if api_protocol != "auto" else {}))
     except Exception as exc:
         raise HTTPException(400, f"failed to fetch model list: {str(exc).strip()[:180]}") from exc
     if not model_names:
@@ -171,6 +174,7 @@ def get_config_secret(config_id: int, user_id: int = Depends(current_user_id)) -
 
 @router.post("/keys", status_code=201)
 async def create_config(payload: dict[str, Any], user_id: int = Depends(current_user_id)) -> dict[str, Any]:
+    """Create a model configuration. Text configs accept apiProtocol: auto (default), chat_completions, responses, anthropic or gemini."""
     normalized = normalize_config_payload(payload)
     validate_api_key(normalized["provider"], normalized["api_key"])
     fields = config_create_fields(payload, normalized)
@@ -216,6 +220,7 @@ async def create_config(payload: dict[str, Any], user_id: int = Depends(current_
 
 @router.patch("/keys/{config_id}")
 async def update_config(config_id: int, payload: dict[str, Any], user_id: int = Depends(current_user_id)) -> dict[str, Any]:
+    """Update a model configuration. Omitted/null apiProtocol preserves the saved text protocol; auto restores existing routing."""
     with db() as session:
         config = _own_config(session, config_id, user_id)
     if not config:

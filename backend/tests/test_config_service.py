@@ -663,6 +663,65 @@ def test_every_video_provider_resolves_capabilities() -> None:
     assert VIDEO_MODEL_CAPABILITIES["wan2.7"]["catalog"] is True
 
 
+def test_api_protocol_round_trip_and_validation() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        original_path = database.DB_PATH
+        database.DB_PATH = str(Path(directory) / "protocol.db")
+        try:
+            init_db()
+            with db() as session:
+                user = User(username="protocol-user", password="x", role="superAdmin", is_disabled=False)
+                session.add(user)
+                session.flush()
+                user_id = int(user.id)
+            payload = {"purpose": "script", "provider": "custom", "modelSeries": "test-model", "baseUrl": "https://relay.example/v1", "apiKey": "test-secret", "isActive": True}
+            personal = asyncio.run(create_config(payload, user_id))["config"]
+            assert personal["apiProtocol"] == "auto"
+            for protocol in ("chat_completions", "responses", "anthropic", "gemini", "auto"):
+                personal = asyncio.run(update_config(personal["id"], {"apiProtocol": protocol}, user_id))["config"]
+                assert personal["apiProtocol"] == protocol
+                with db() as session:
+                    assert active_model_config(session, user_id, "script", "test")["apiProtocol"] == protocol
+                unchanged = asyncio.run(update_config(personal["id"], {"description": protocol, "apiProtocol": None}, user_id))["config"]
+                assert unchanged["apiProtocol"] == protocol
+            official = asyncio.run(create_default_model({**payload, "apiProtocol": "responses"}, user_id))["config"]
+            assert official["apiProtocol"] == "responses"
+            updated = asyncio.run(update_model_config(official["id"], {"apiProtocol": "anthropic"}, user_id))["config"]
+            assert updated["apiProtocol"] == "anthropic"
+            for invalid in ("", "unknown", False, [], 0):
+                try:
+                    normalize_config_payload({**payload, "apiProtocol": invalid})
+                except HTTPException as exc:
+                    assert exc.status_code == 400
+                else:
+                    raise AssertionError(f"accepted invalid protocol {invalid!r}")
+            try:
+                normalize_config_payload({"purpose": "image", "provider": "openai", "modelSeries": "gpt-image-1", "apiProtocol": "responses"})
+            except HTTPException as exc:
+                assert exc.status_code == 400
+            else:
+                raise AssertionError("accepted a text protocol for image generation")
+            # Switching purpose from text to media resets omitted protocol to auto, while an explicit non-auto value is rejected.
+            personal = asyncio.run(update_config(personal["id"], {"apiProtocol": "responses"}, user_id))["config"]
+            try:
+                asyncio.run(update_config(personal["id"], {"purpose": "image", "provider": "openai", "modelSeries": "gpt-image-1", "baseUrl": "", "apiProtocol": "responses"}, user_id))
+            except HTTPException as exc:
+                assert exc.status_code == 400
+            else:
+                raise AssertionError("accepted a text protocol when switching purpose to image")
+            switched = asyncio.run(update_config(personal["id"], {"purpose": "image", "provider": "openai", "modelSeries": "gpt-image-1", "baseUrl": ""}, user_id))["config"]
+            assert switched["purpose"] == "image" and switched["apiProtocol"] == "auto"
+            # discover_models treats explicit null apiProtocol as auto (using KNOWN_MODELS), while explicit protocols hit list_models.
+            null_protocol = asyncio.run(discover_models({"provider": "doubao", "baseUrl": "https://ark.cn-beijing.volces.com/api/v3", "apiKey": "", "apiProtocol": None}, user_id))
+            assert null_protocol["models"]
+            with patch("app.api.v1.settings.models.list_models", new=AsyncMock(return_value=["doubao-responses"])) as list_mock:
+                explicit = asyncio.run(discover_models({"provider": "doubao", "baseUrl": "https://ark.cn-beijing.volces.com/api/v3", "apiKey": "test-secret", "apiProtocol": "responses"}, user_id))
+            assert explicit == {"models": ["doubao-responses"]}
+            list_mock.assert_awaited_once_with("doubao", "test-secret", "https://ark.cn-beijing.volces.com/api/v3", api_protocol="responses")
+        finally:
+            database.DB_PATH = original_path
+
+
 def test_audio_switch_survives_the_capability_round_trip() -> None:
     """Configs saved before the audio switch existed must still pick up the contract.
 
@@ -711,3 +770,4 @@ if __name__ == "__main__":
     test_legacy_model_config_tables_merge_without_losing_references()
     test_every_video_provider_resolves_capabilities()
     test_audio_switch_survives_the_capability_round_trip()
+    test_api_protocol_round_trip_and_validation()
