@@ -113,6 +113,16 @@ class ImageResult:
     format: str = "png"
 
 
+def is_native_dashscope_host(hostname: str | None) -> bool:
+    """Recognize DashScope shared, international, and workspace MaaS hosts (`*.maas.aliyuncs.com`)."""
+    host = (hostname or "").lower()
+    return (
+        host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"}
+        or host.endswith(".dashscope.aliyuncs.com")
+        or host.endswith(".maas.aliyuncs.com")
+    )
+
+
 def pick_model(provider: str, requested: str = "") -> str:
     requested = requested.strip()
     if requested:
@@ -120,7 +130,7 @@ def pick_model(provider: str, requested: str = "") -> str:
     return {
         "openai": "gpt-4o-mini",
         "deepseek": "deepseek-chat",
-        "qwen": "qwen-plus",
+        "qwen": "qwen4-plus",
         "doubao": "doubao-seed-1-6-250615",
         "gemini": "gemini-3.6-flash",
         "anthropic": "claude-3-5-sonnet-20240620",
@@ -163,7 +173,7 @@ def image_base_url_for(provider: str, base_url: str = "") -> str:
     if provider == "qwen":
         base = (base_url or QWEN_MEDIA_BASE_URL).strip().rstrip("/")
         parsed = urlparse(base)
-        if (parsed.hostname or "").lower() == "dashscope.aliyuncs.com":
+        if is_native_dashscope_host(parsed.hostname):
             return f"{parsed.scheme or 'https'}://{parsed.netloc}/api/v1"
         return base
     if provider == "grok":
@@ -195,7 +205,7 @@ def _is_native_gemini_image_url(base_url: str = "") -> bool:
 
 
 def _is_native_qwen_image_url(base_url: str = "") -> bool:
-    return (urlparse(base_url or QWEN_MEDIA_BASE_URL).hostname or "").lower() == "dashscope.aliyuncs.com"
+    return is_native_dashscope_host(urlparse(base_url or QWEN_MEDIA_BASE_URL).hostname)
 
 
 def _is_native_grok_image_url(base_url: str = "") -> bool:
@@ -1080,7 +1090,7 @@ class ModelRouter:
         }
         headers = {"Authorization": f"Bearer {api_key.strip()}", "X-DashScope-Async": "enable"}
         base = image_base_url_for("qwen", base_url)
-        if urlparse(base).hostname == "dashscope.aliyuncs.com":
+        if is_native_dashscope_host(urlparse(base).hostname):
             response = await asyncio.to_thread(
                 ImageGeneration.async_call,
                 model=model.strip(), api_key=api_key.strip(), messages=payload["input"]["messages"],
@@ -1089,7 +1099,7 @@ class ModelRouter:
             if getattr(response, "status_code", 200) != 200:
                 raise ValueError(f"Qwen image task creation failed: {getattr(response, 'message', '') or getattr(response, 'code', '')}")
             response = await asyncio.to_thread(
-                ImageGeneration.wait, response, api_key=api_key.strip(), wait_timeout=GENERATION_TIMEOUT_SECONDS
+                ImageGeneration.wait, response, api_key=api_key.strip(), wait_timeout=GENERATION_TIMEOUT_SECONDS, base_address=base
             )
             if getattr(response, "status_code", 200) != 200:
                 raise ValueError(f"Qwen image task failed: {getattr(response, 'message', '') or getattr(response, 'code', '')}")

@@ -16,6 +16,7 @@ from dashscope.utils.oss_utils import OssUtils
 from google import genai
 from google.genai import types
 
+from app.llms.router import is_native_dashscope_host
 from app.services.config_service import is_omni_video_model, normalize_provider
 
 
@@ -185,12 +186,13 @@ def qwen_video_family(model: str) -> str:
     """Which DashScope media contract a Qwen video model speaks.
 
     Kept as a family rather than a per-model table because the wire contract changed
-    between generations, not between revisions: Wan 3.0 renamed the driving track to
-    `reference_audio` and added the `audio` output switch, Wan 2.7 takes a timbre to
-    imitate under `reference_voice`, and anything older still speaks `driving_audio`.
+    between generations, not between revisions: Wan 3.0 and HappyWan (`happywan*`) renamed
+    the driving track to `reference_audio` and added the `audio` output switch, Wan 2.7
+    takes a timbre to imitate under `reference_voice`, and anything older still speaks
+    `driving_audio`.
     """
     normalized = model.strip().lower()
-    if normalized.startswith("wan3.0"):
+    if normalized.startswith(("wan3.0", "happywan")):
         return "wan3"
     if normalized == "wan2.7" or normalized.startswith("wan2.7-r2v"):
         return "wan27"
@@ -462,7 +464,7 @@ def sand_video_origin(base_url: str = "") -> str:
 
 
 def is_native_qwen_video_url(base_url: str) -> bool:
-    return (urlparse(base_url or QWEN_VIDEO_BASE_URL).hostname or "").lower() == "dashscope.aliyuncs.com"
+    return is_native_dashscope_host(urlparse(base_url or QWEN_VIDEO_BASE_URL).hostname)
 
 
 def qwen_media_policy_model(model: str) -> str:
@@ -904,7 +906,7 @@ async def _generate_qwen_video_sdk(
         if getattr(task, "status_code", 200) != 200:
             raise ValueError(f"Qwen video task creation failed: {getattr(task, 'message', '') or getattr(task, 'code', '')}")
         result = await asyncio.to_thread(
-            VideoSynthesis.wait, task, api_key=api_key.strip(), wait_timeout=GENERATION_TIMEOUT_SECONDS
+            VideoSynthesis.wait, task, api_key=api_key.strip(), wait_timeout=GENERATION_TIMEOUT_SECONDS, base_address=base
         )
         if getattr(result, "status_code", 200) != 200:
             raise ValueError(f"Qwen video task failed: {getattr(result, 'message', '') or getattr(result, 'code', '')}")

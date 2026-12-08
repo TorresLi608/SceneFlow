@@ -357,7 +357,7 @@ def test_qwen_image_uses_async_task_with_reference_images() -> None:
     assert request["messages"][0]["content"][0]["image"].startswith("data:image/png;base64,")
     assert request["messages"][0]["content"][-1] == {"text": "draw it"}
     assert request["size"] == "2048*1152"
-    wait.assert_called_once_with(response, api_key="test-key", wait_timeout=GENERATION_TIMEOUT_SECONDS)
+    wait.assert_called_once_with(response, api_key="test-key", wait_timeout=GENERATION_TIMEOUT_SECONDS, base_address="https://dashscope.aliyuncs.com/api/v1")
 
 
 def test_qwen_image_reads_wan27_choice_result() -> None:

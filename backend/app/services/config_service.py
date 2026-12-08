@@ -45,6 +45,10 @@ VIDEO_MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "wan2.7-r2v-2026-06-12": {"provider": "qwen", "catalog": False, "qualities": ["720p", "1080p"], "aspectRatios": ["16:9", "9:16", "1:1", "4:3", "3:4"], "minDuration": 2, "maxDuration": 15, "maxReferenceImages": 5, "maxReferenceVideos": 1, "maxReferenceAudios": 1, "audioParam": "reference_voice", "audioDefault": False},
     "wan3.0-video": {"provider": "qwen", "catalog": True, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16"], "minDuration": 2, "maxDuration": 30, "maxReferenceImages": 10, "maxReferenceVideos": 5, "maxReferenceAudios": 5, "audioParam": "audio", "audioDefault": True},
     "wan3.0-video-prime": {"provider": "qwen", "catalog": True, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["adaptive", "16:9", "4:3", "1:1", "3:4", "9:16"], "minDuration": 2, "maxDuration": 30, "maxReferenceImages": 10, "maxReferenceVideos": 5, "maxReferenceAudios": 5, "audioParam": "audio", "audioDefault": True},
+    # HappyWan / HappyWan Prime: Alibaba DashScope's 2–45 s omni-reference video family
+    # (up to 50 reference images, 10 videos, and 10 audios; native audio switch `audio`).
+    "happywan": {"provider": "qwen", "catalog": True, "supportsStartEndFrames": True, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "minDuration": 2, "maxDuration": 45, "maxReferenceImages": 50, "maxReferenceVideos": 10, "maxReferenceAudios": 10, "audioParam": "audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": True},
+    "happywan-prime": {"provider": "qwen", "catalog": True, "supportsStartEndFrames": True, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "minDuration": 2, "maxDuration": 45, "maxReferenceImages": 50, "maxReferenceVideos": 10, "maxReferenceAudios": 10, "audioParam": "audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": True},
     # xAI does not publish a video reference-image limit; 5 is a conservative declaration
     # (the Imagine editing contract documents five), and admins can override it for a relay
     # revision through the capability JSON.
@@ -66,8 +70,8 @@ def is_omni_video_model(model: str) -> bool:
 def default_video_capabilities(provider: str, model: str = "") -> dict[str, Any]:
     known = VIDEO_MODEL_CAPABILITIES.get(model.strip().lower())
     normalized_model = model.strip().lower()
-    supports_first_frame = normalized_model.startswith(("wan2.7", "wan3.0", "doubao-seedance"))
-    supports_last_frame = normalized_model.startswith(("wan3.0", "doubao-seedance"))
+    supports_first_frame = normalized_model.startswith(("wan2.7", "wan3.0", "happywan", "doubao-seedance"))
+    supports_last_frame = normalized_model.startswith(("wan3.0", "happywan", "doubao-seedance"))
     if known:
         return {
             "qualities": list(known["qualities"]), "fps": [], "aspectRatios": list(known["aspectRatios"]),

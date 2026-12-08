@@ -21,6 +21,9 @@ router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 KNOWN_MODELS = {
     "qwen": [
+        "qwen4-max",
+        "qwen4-plus",
+        "qwen4-flash",
         "wan2.7-image",
         "wan2.7-image-pro",
         "wan2.7-t2v",
@@ -32,6 +35,9 @@ KNOWN_MODELS = {
         "kling-v3-omni-video-generation",
         "kling/kling-v3-omni-video-generation",
         "wan3.0-video",
+        "wan3.0-video-prime",
+        "happywan",
+        "happywan-prime",
     ],
     "doubao": [
         "doubao-seedance-2.0",
