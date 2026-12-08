@@ -184,6 +184,30 @@ function defaultVideoCapabilities(provider: string, model = ""): VideoCapabiliti
       supportsStartEndFrames: false,
     };
   }
+  if (provider === "qwen" && normalized.startsWith("happywan")) {
+    return {
+      qualities: ["480p", "720p", "1080p"],
+      fps: [],
+      aspectRatios: ["adaptive", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+      promptExtend: true,
+      minDuration: 2,
+      maxDuration: 45,
+      referenceImages: true,
+      referenceImagesRequired: false,
+      maxReferenceImages: 50,
+      referenceVideo: true,
+      maxReferenceVideos: 10,
+      referenceVideosRequired: false,
+      referenceAudio: true,
+      maxReferenceAudios: 10,
+      referenceAudiosRequired: false,
+      audioParam: "audio",
+      audioDefault: true,
+      supportsFirstFrame: true,
+      supportsLastFrame: true,
+      supportsStartEndFrames: true,
+    };
+  }
   if (provider === "qwen" && normalized.startsWith("wan3.0")) {
     return {
       qualities: ["480p", "720p", "1080p"],

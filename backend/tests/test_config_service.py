@@ -90,6 +90,9 @@ def test_discover_qwen_native_models_returns_all_known_models() -> None:
 
     assert result == {
         "models": [
+            "qwen4-max",
+            "qwen4-plus",
+            "qwen4-flash",
             "wan2.7-image",
             "wan2.7-image-pro",
             "wan2.7-t2v",
@@ -101,6 +104,9 @@ def test_discover_qwen_native_models_returns_all_known_models() -> None:
             "kling-v3-omni-video-generation",
             "kling/kling-v3-omni-video-generation",
             "wan3.0-video",
+            "wan3.0-video-prime",
+            "happywan",
+            "happywan-prime",
         ]
     }
     list_models.assert_not_awaited()
@@ -307,6 +313,8 @@ def test_gemini_image_helpers() -> None:
     assert _openai_image_size("16:9") == "1536x1024"
     assert _openai_image_quality("2K") == "medium"
     assert image_base_url_for("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1") == "https://dashscope.aliyuncs.com/api/v1"
+    assert image_base_url_for("qwen", "https://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") == "https://ws-123.cn-beijing.maas.aliyuncs.com/api/v1"
+    assert image_base_url_for("qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1") == "https://dashscope-intl.aliyuncs.com/api/v1"
     assert image_base_url_for("qwen", "https://relay.example.com/v1") == "https://relay.example.com/v1"
 
 
@@ -670,6 +678,8 @@ def test_every_video_provider_resolves_capabilities() -> None:
         ("doubao", "doubao-seedance-2.5"),
         ("qwen", "wan2.7-i2v"),
         ("qwen", "wan3.0-video"),
+        ("qwen", "happywan"),
+        ("qwen", "happywan-prime"),
         ("grok", "grok-imagine-video-1.5"),
         ("grok", "relay-grok-video"),
         ("sand", "magi-2"),
@@ -687,6 +697,14 @@ def test_every_video_provider_resolves_capabilities() -> None:
     assert (seedance25["maxReferenceImages"], seedance25["maxReferenceVideos"], seedance25["maxReferenceAudios"]) == (30, 10, 10)
     assert default_video_capabilities("doubao", "doubao-seedance-2.0")["maxReferenceVideos"] == 3
     assert VIDEO_MODEL_CAPABILITIES["wan2.7"]["catalog"] is True
+    happywan = default_video_capabilities("qwen", "happywan-prime")
+    assert (happywan["minDuration"], happywan["maxDuration"]) == (2, 45)
+    assert (happywan["maxReferenceImages"], happywan["maxReferenceVideos"], happywan["maxReferenceAudios"]) == (50, 10, 10)
+    assert (happywan["supportsFirstFrame"], happywan["supportsLastFrame"], happywan["audioParam"], happywan["audioDefault"]) == (True, True, "audio", True)
+    assert "adaptive" in happywan["aspectRatios"] and "21:9" in happywan["aspectRatios"]
+    assert VIDEO_MODEL_CAPABILITIES["happywan-prime"]["catalog"] is True
+    qwen4 = normalize_config_payload({"purpose": "script", "provider": "qwen", "modelSeries": "qwen4-max", "apiKey": "new-secret-key"})
+    assert (qwen4["provider"], qwen4["model"]) == ("qwen", "qwen4-max")
 
 
 def test_api_protocol_round_trip_and_validation() -> None:

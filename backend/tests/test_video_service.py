@@ -159,7 +159,7 @@ def test_qwen_native_video_uploads_media_to_temporary_oss() -> None:
     assert request["base_address"] == "https://dashscope.aliyuncs.com/api/v1"
     assert request["ratio"] == "16:9"
     assert request["extra_input"]["media"] == [{"type": "reference_image", "url": "oss://temp/frame.png"}]
-    wait.assert_called_once_with(created, api_key="test-key", wait_timeout=GENERATION_TIMEOUT_SECONDS)
+    wait.assert_called_once_with(created, api_key="test-key", wait_timeout=GENERATION_TIMEOUT_SECONDS, base_address="https://dashscope.aliyuncs.com/api/v1")
 
 
 def test_qwen_media_policy_uses_supported_upload_model() -> None:
@@ -231,7 +231,58 @@ def test_video_media_capabilities_are_enforced() -> None:
 
 def test_qwen_native_url_detection_keeps_relays_configurable() -> None:
     assert is_native_qwen_video_url("https://dashscope.aliyuncs.com/api/v1")
+    assert is_native_qwen_video_url("https://ws-123.cn-beijing.maas.aliyuncs.com/api/v1")
+    assert is_native_qwen_video_url("https://dashscope-intl.aliyuncs.com/api/v1")
     assert not is_native_qwen_video_url("https://relay.example.com/api/v1")
+
+
+def test_qwen_happywan_prime_uses_wan3_omni_contract_and_audio_switch() -> None:
+    response = SimpleNamespace(json=lambda: {"output": {"task_id": "hw-1"}}, raise_for_status=lambda: None)
+    task = SimpleNamespace(json=lambda: {"output": {"task_status": "SUCCEEDED", "video_url": "https://video.test/hw.mp4"}}, raise_for_status=lambda: None)
+    video = SimpleNamespace(content=b"hw-mp4", raise_for_status=lambda: None)
+    client = AsyncMock()
+    client.post.return_value = response
+    client.get.side_effect = [task, video]
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    with patch("app.services.video_service.httpx.AsyncClient", return_value=context), patch("app.services.video_service.asyncio.sleep", new=AsyncMock()):
+        result = asyncio.run(
+            _generate_qwen_video(
+                "test-key",
+                "happywan-prime",
+                "图1 walks with 视频1 motion and 音频1 sound",
+                "1080p",
+                30,
+                True,
+                [REFERENCE],
+                [{"url": "https://cdn.example.com/ref.mp4"}],
+                [{"url": "https://cdn.example.com/ref.mp3"}],
+                "https://relay.example.com/api/v1",
+                "adaptive",
+                output_audio=True,
+                first_frame=REFERENCE,
+                last_frame=REFERENCE,
+            )
+        )
+
+    assert result.data == b"hw-mp4"
+    body = client.post.call_args.kwargs["json"]
+    assert body["model"] == "happywan-prime"
+    assert body["parameters"] == {
+        "duration": 30,
+        "prompt_extend": True,
+        "watermark": False,
+        "resolution": "1080P",
+        "ratio": "adaptive",
+        "audio": True,
+    }
+    assert [item["type"] for item in body["input"]["media"]] == [
+        "first_frame",
+        "last_frame",
+        "reference_image",
+        "reference_video",
+        "reference_audio",
+    ]
 
 
 def test_grok_video_base_url_normalizes_only_the_official_host() -> None:
@@ -522,6 +573,7 @@ if __name__ == "__main__":
     test_saved_video_defaults_drop_options_unsupported_by_a_new_model()
     test_video_media_capabilities_are_enforced()
     test_qwen_native_url_detection_keeps_relays_configurable()
+    test_qwen_happywan_prime_uses_wan3_omni_contract_and_audio_switch()
     test_grok_video_base_url_normalizes_only_the_official_host()
     test_grok_video_submits_xai_task_and_downloads_result()
     test_grok_video_reports_provider_failure_and_keeps_relay_base()

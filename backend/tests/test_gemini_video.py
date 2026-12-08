@@ -6,7 +6,6 @@ import json
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from google import genai
 
 from app.services.video_service import generate_video, is_native_gemini_video_url
 
@@ -26,16 +25,23 @@ def test_official_sdk_serializes_submits_polls_and_downloads() -> None:
 
     def handle(request):
         requests.append(request)
+        if request.url.host == "cdn.example.com":
+            assert "x-goog-api-key" not in request.headers
+            return httpx.Response(200, content=b"official-mp4")
         assert request.headers["x-goog-api-key"] == "test-key"
         if request.method == "POST":
             assert request.url.path == "/v1beta/models/veo-3.1-generate-preview:predictLongRunning"
             payload = json.loads(request.content)
+            assert payload["parameters"]["sampleCount"] == 1
             assert payload["parameters"]["durationSeconds"] == 8
             assert payload["parameters"]["aspectRatio"] == "9:16"
+            assert payload["parameters"]["resolution"] == "720p"
             assert "fps" not in payload["parameters"]
             assert payload["instances"][0]["image"]["bytesBase64Encoded"] == base64.b64encode(b"image").decode()
+            assert payload["instances"][0]["image"]["mimeType"] == "image/png"
             return httpx.Response(200, json={"name": "models/veo-3.1-generate-preview/operations/task-1"})
         if "operations" in request.url.path:
+            assert request.url.path == "/v1beta/models/veo-3.1-generate-preview/operations/task-1"
             return httpx.Response(200, json={
                 "name": "models/veo-3.1-generate-preview/operations/task-1", "done": True,
                 "response": {"generateVideoResponse": {"generatedSamples": [{"video": {
@@ -43,18 +49,17 @@ def test_official_sdk_serializes_submits_polls_and_downloads() -> None:
                 }}]}},
             })
         assert request.url.path == "/v1beta/files/clip:download"
-        return httpx.Response(200, content=b"official-mp4")
+        return httpx.Response(302, headers={"location": "https://cdn.example.com/clip.mp4"})
 
-    original_client = genai.Client
+    original_client = httpx.AsyncClient
 
     def client_factory(**kwargs):
-        kwargs["http_options"]["async_client_args"] = {"transport": httpx.MockTransport(handle)}
-        return original_client(**kwargs)
+        return original_client(**kwargs, transport=httpx.MockTransport(handle))
 
-    with patch("app.services.video_service.genai.Client", side_effect=client_factory), patch("app.services.video_service.asyncio.sleep", new=AsyncMock()):
+    with patch("app.services.video_service.httpx.AsyncClient", side_effect=client_factory), patch("app.services.video_service.asyncio.sleep", new=AsyncMock()):
         result = asyncio.run(generate("https://generativelanguage.googleapis.com/v1beta", fps=24, first_frame=REFERENCE))
     assert result.data == b"official-mp4"
-    assert len(requests) == 3
+    assert len(requests) == 4
 
 
 def test_relay_task_contracts_and_token_scope() -> None:
