@@ -119,6 +119,21 @@ def test_character_state_reference_resolves_parent_label() -> None:
     )["prompt"] == "<图片1> 韩立青年"
 
 
+def test_sand_magi2_uses_at_handle_placeholders() -> None:
+    result = compile_prompt(
+        "@小满 在 @走廊片段 中说出 @旁白",
+        provider="sand",
+        model="magi-2",
+        references=[
+            {"kind": "character", "id": "c1", "label": "小满"},
+            {"kind": "scenevideo", "id": "v1", "label": "走廊片段"},
+            {"kind": "voice", "id": "a1", "label": "旁白"},
+        ],
+    )
+    assert result["prompt"] == "@Image1 在 @Video1 中说出 @Audio1"
+    assert [item["type"] for item in result["media"]] == ["reference_image", "reference_video", "reference_audio"]
+
+
 if __name__ == "__main__":
     test_labels_become_positional_references()
     test_each_media_kind_counts_separately()
@@ -129,3 +144,4 @@ if __name__ == "__main__":
     test_doubao_uses_angle_bracket_media_placeholders_with_label()
     test_existing_provider_markers_are_normalized()
     test_character_state_reference_resolves_parent_label()
+    test_sand_magi2_uses_at_handle_placeholders()

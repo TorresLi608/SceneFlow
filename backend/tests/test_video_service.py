@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app.services.generation_service import _generate_scene_video
-from app.services.video_service import GENERATION_TIMEOUT_SECONDS, VideoResult, VideoSettings, _generate_doubao_video_sdk, _generate_grok_video, _generate_qwen_video, build_doubao_payload, gemini_video_base_url, grok_video_base_url, is_native_qwen_video_url, qwen_media_policy_model, resolve_qwen_video_quality, resolve_video_options, resolve_video_settings, supported_video_defaults, validate_video_inputs
+from app.services.video_service import GENERATION_TIMEOUT_SECONDS, VideoResult, VideoSettings, _generate_doubao_video_sdk, _generate_grok_video, _generate_qwen_video, _generate_sand_video, build_doubao_payload, gemini_video_base_url, grok_video_base_url, is_native_qwen_video_url, qwen_media_policy_model, resolve_qwen_video_quality, resolve_video_options, resolve_video_settings, sand_video_origin, supported_video_defaults, validate_video_inputs
 
 
 REFERENCE = {"name": "first.png", "data": "data:image/png;base64," + base64.b64encode(b"image").decode("ascii")}
@@ -26,11 +26,13 @@ def test_aspect_ratio_mapping_and_provider_limits() -> None:
     assert resolve_video_settings("doubao", "1280x720") == VideoSettings("720p", "16:9")
     assert resolve_video_settings("doubao", "720x1280") == VideoSettings("720p", "9:16")
     assert resolve_video_settings("doubao", "1920x1080") == VideoSettings("1080p", "16:9")
-    assert_raises("only supported for Doubao, Gemini, and Grok", lambda: resolve_video_settings("qwen", "1280x720"))
+    assert_raises("only supported for Doubao, Gemini, Grok, and Sand AI", lambda: resolve_video_settings("qwen", "1280x720"))
     assert_raises("1:1", lambda: resolve_video_settings("gemini", "1024x1024"))
     assert resolve_video_settings("grok", "16:9", "1080p") == VideoSettings("1080p", "16:9")
     assert resolve_video_settings("grok", "1280x720") == VideoSettings("720p", "16:9")
     assert_raises("unsupported video aspect ratio", lambda: resolve_video_settings("grok", "adaptive"))
+    assert resolve_video_settings("sand", "16:9", "1080p") == VideoSettings("1080p", "16:9")
+    assert_raises("unsupported video aspect ratio", lambda: resolve_video_settings("sand", "adaptive"))
     assert resolve_qwen_video_quality("480P") == "480p"
     assert resolve_qwen_video_quality("1080p") == "1080p"
     assert resolve_qwen_video_quality("4k") == "4k"
@@ -293,6 +295,131 @@ def test_grok_video_reports_provider_failure_and_keeps_relay_base() -> None:
     assert client.post.call_args.kwargs["json"] == {"model": "grok-imagine-video", "prompt": "camera move", "duration": 5}
 
 
+def test_sand_magi2_native_v2_uploads_assets_and_polls_result() -> None:
+    assert sand_video_origin("") == "https://api.sand.ai"
+    assert sand_video_origin("https://api.sand.ai/v2") == "https://api.sand.ai"
+    assert sand_video_origin("https://api.sand.ai/compatible/ark/api/v3/") == "https://api.sand.ai"
+
+    uploaded_img = SimpleNamespace(text='{"id": 9007199254740993}', json=lambda: {"id": 9007199254740993}, raise_for_status=lambda: None)
+    created = SimpleNamespace(json=lambda: {"id": "gen-42"}, raise_for_status=lambda: None)
+    queued = SimpleNamespace(json=lambda: {"id": "gen-42", "status": "processing"}, raise_for_status=lambda: None)
+    succeeded = SimpleNamespace(
+        json=lambda: {"id": "gen-42", "status": "succeeded", "output": {"videoUrl": "https://files.sand.ai/out.mp4"}},
+        raise_for_status=lambda: None,
+    )
+    video = SimpleNamespace(content=b"magi-mp4", raise_for_status=lambda: None)
+    client = AsyncMock()
+    client.post.side_effect = [uploaded_img, created]
+    client.get.side_effect = [queued, succeeded, video]
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    with patch("app.services.video_service.httpx.AsyncClient", return_value=context), patch("app.services.video_service.asyncio.sleep", new=AsyncMock()):
+        result = asyncio.run(
+            _generate_sand_video(
+                "sand-key",
+                "magi-2",
+                "@Image1 walks forward",
+                VideoSettings("1080p", "16:9"),
+                "1080p",
+                6,
+                True,
+                [REFERENCE],
+                [{"url": "https://cdn.example.com/ref.mp4"}],
+                [],
+                "",
+                True,
+                None,
+                None,
+            )
+        )
+
+    assert result.data == b"magi-mp4"
+    assert client.post.call_args_list[0].args[0] == "https://api.sand.ai/v1/assets"
+    assert client.post.call_args_list[1].args[0] == "https://api.sand.ai/v2/generations"
+    payload = client.post.call_args_list[1].kwargs["json"]
+    assert payload == {
+        "model": "magi-2",
+        "parts": [
+            {"type": "text", "text": "@Image1 walks forward"},
+            {"type": "reference_image", "image": {"assetId": "9007199254740993"}},
+            {"type": "reference_video", "video": {"url": "https://cdn.example.com/ref.mp4"}},
+        ],
+        "duration": 6,
+        "aspectRatio": "16:9",
+        "resolution": "1080p",
+        "generateAudio": True,
+        "enhancePrompt": True,
+    }
+    assert client.get.call_args_list[0].args[0] == "https://api.sand.ai/v2/generations/gen-42"
+    # External CDN downloads must not leak the Sand API Bearer header.
+    assert client.get.call_args_list[2].kwargs["headers"] == {}
+
+
+def test_sand_magi2_frames_use_ark_compatible_endpoint_without_watermark() -> None:
+    first_upload = SimpleNamespace(text='{"id": 101}', json=lambda: {"id": 101}, raise_for_status=lambda: None)
+    last_upload = SimpleNamespace(text='{"id": 102}', json=lambda: {"id": 102}, raise_for_status=lambda: None)
+    created = SimpleNamespace(json=lambda: {"id": "ark-99"}, raise_for_status=lambda: None)
+    succeeded = SimpleNamespace(
+        json=lambda: {"id": "ark-99", "status": "succeeded", "content": {"video_url": "https://files.sand.ai/ark.mp4"}},
+        raise_for_status=lambda: None,
+    )
+    video = SimpleNamespace(content=b"ark-mp4", raise_for_status=lambda: None)
+    client = AsyncMock()
+    client.post.side_effect = [first_upload, last_upload, created]
+    client.get.side_effect = [succeeded, video]
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    with patch("app.services.video_service.httpx.AsyncClient", return_value=context), patch("app.services.video_service.asyncio.sleep", new=AsyncMock()):
+        result = asyncio.run(
+            _generate_sand_video(
+                "sand-key",
+                "magi-2",
+                "smooth camera push",
+                VideoSettings("1080p", "9:16"),
+                "1080p",
+                5,
+                False,
+                [],
+                [],
+                [],
+                "https://api.sand.ai",
+                False,
+                REFERENCE,
+                REFERENCE,
+            )
+        )
+
+    assert result.data == b"ark-mp4"
+    assert client.post.call_args_list[2].args[0] == "https://api.sand.ai/compatible/ark/api/v3/contents/generations/tasks"
+    payload = client.post.call_args_list[2].kwargs["json"]
+    assert "watermark" not in payload
+    assert payload == {
+        "model": "magi-2",
+        "content": [
+            {"type": "text", "text": "smooth camera push"},
+            {"type": "image_url", "role": "first_frame", "image_url": {"url": "asset://101"}},
+            {"type": "image_url", "role": "last_frame", "image_url": {"url": "asset://102"}},
+        ],
+        "duration": 5,
+        "ratio": "9:16",
+        "resolution": "1080p",
+        "generate_audio": False,
+    }
+
+    assert_raises(
+        "requires a first frame when a last frame is set",
+        lambda: asyncio.run(
+            _generate_sand_video("k", "magi-2", "p", VideoSettings("1080p", "16:9"), "1080p", 5, False, [], [], [], "", None, None, REFERENCE)
+        ),
+    )
+    assert_raises(
+        "does not mix start/end frames with general",
+        lambda: asyncio.run(
+            _generate_sand_video("k", "magi-2", "p", VideoSettings("1080p", "16:9"), "1080p", 5, False, [REFERENCE], [], [], "", None, REFERENCE, None)
+        ),
+    )
+
+
 def _render_scene_video(options: dict, media: list[dict], max_images: int = 1, *, style_prompt: str = ""):
     """Drive one scene render with the providers stubbed, and hand back the request made."""
     config = {
@@ -398,6 +525,8 @@ if __name__ == "__main__":
     test_grok_video_base_url_normalizes_only_the_official_host()
     test_grok_video_submits_xai_task_and_downloads_result()
     test_grok_video_reports_provider_failure_and_keeps_relay_base()
+    test_sand_magi2_native_v2_uploads_assets_and_polls_result()
+    test_sand_magi2_frames_use_ark_compatible_endpoint_without_watermark()
     test_storyboard_video_passes_scene_media_and_capabilities()
     test_a_render_without_audio_sends_none()
     test_selected_video_references_replace_automatic_character_media()

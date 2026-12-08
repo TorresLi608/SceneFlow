@@ -373,6 +373,30 @@ def test_grok_video_catalog_and_relay_fallback_capabilities() -> None:
     assert "adaptive" not in relay["aspectRatios"]
 
 
+def test_sand_magi2_config_and_capabilities() -> None:
+    video = normalize_config_payload(
+        {
+            "purpose": "video",
+            "provider": "sand.ai",
+            "modelSeries": "MAGI-2",
+            "baseUrl": "https://api.sand.ai",
+            "apiKey": "new-secret-key",
+        }
+    )
+    assert (video["provider"], video["model"], video["base_url"]) == ("sand", "magi-2", "https://api.sand.ai")
+    caps = video["video_capabilities"]
+    assert caps["qualities"] == ["1080p"]
+    assert caps["fps"] == []
+    assert "adaptive" not in caps["aspectRatios"]
+    assert (caps["minDuration"], caps["maxDuration"], caps["promptExtend"]) == (4, 30, True)
+    assert (caps["maxReferenceImages"], caps["maxReferenceVideos"], caps["maxReferenceAudios"]) == (10, 5, 5)
+    assert (caps["supportsFirstFrame"], caps["supportsLastFrame"], caps["supportsStartEndFrames"]) == (True, True, True)
+    assert (caps["audioParam"], caps["audioDefault"]) == ("with_audio", True)
+    assert VIDEO_MODEL_CAPABILITIES["magi-2"]["catalog"] is True
+    discovered = asyncio.run(discover_models({"provider": "sand", "baseUrl": "https://api.sand.ai", "apiKey": ""}, 1))
+    assert discovered == {"models": ["magi-2"]}
+
+
 def test_user_config_pricing_round_trip() -> None:
     with tempfile.TemporaryDirectory() as directory:
         original_path = database.DB_PATH
@@ -648,6 +672,8 @@ def test_every_video_provider_resolves_capabilities() -> None:
         ("qwen", "wan3.0-video"),
         ("grok", "grok-imagine-video-1.5"),
         ("grok", "relay-grok-video"),
+        ("sand", "magi-2"),
+        ("sand", "custom-magi-revision"),
         ("openai", ""),
     ):
         capabilities = default_video_capabilities(provider, model)
@@ -763,6 +789,7 @@ if __name__ == "__main__":
     test_grok_image_helpers_normalize_only_the_official_host()
     test_grok_configs_are_valid_for_every_media_purpose()
     test_grok_video_catalog_and_relay_fallback_capabilities()
+    test_sand_magi2_config_and_capabilities()
     test_user_config_pricing_round_trip()
     test_price_only_admin_edit_skips_model_revalidation()
     test_model_config_source_switch_preserves_id_and_key()

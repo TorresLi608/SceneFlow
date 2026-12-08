@@ -23,6 +23,9 @@ DOUBAO_VIDEO_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 GEMINI_VIDEO_BASE_URL = "https://generativelanguage.googleapis.com"
 QWEN_VIDEO_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
 GROK_VIDEO_BASE_URL = "https://api.x.ai/v1"
+SAND_VIDEO_BASE_URL = "https://api.sand.ai"
+SAND_POLL_INTERVAL_SECONDS = 10
+SAND_MAX_AUDIO_BYTES = 15 * 1024 * 1024
 DATA_URL_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_MEDIA_BYTES = 50 * 1024 * 1024
@@ -152,8 +155,15 @@ def resolve_video_settings(provider: str, aspect_ratio: str, quality: str | None
         if settings is None:
             raise ValueError("unsupported video aspect ratio")
         return settings
+    if provider == "sand":
+        settings = VIDEO_SETTINGS.get(aspect_ratio)
+        if settings is None and aspect_ratio in GROK_VIDEO_ASPECT_RATIOS:
+            settings = VideoSettings(quality or "1080p", aspect_ratio)
+        if settings is None:
+            raise ValueError("unsupported video aspect ratio")
+        return settings
     if provider not in {"doubao", "gemini"}:
-        raise ValueError("aspect ratio is only supported for Doubao, Gemini, and Grok")
+        raise ValueError("aspect ratio is only supported for Doubao, Gemini, Grok, and Sand AI")
     settings = VIDEO_SETTINGS.get(aspect_ratio)
     if settings is None and aspect_ratio in {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive"}:
         settings = VideoSettings(quality or "720p", aspect_ratio)
@@ -439,6 +449,16 @@ def grok_video_base_url(base_url: str = "") -> str:
     if (parsed.hostname or "").lower() == "api.x.ai" and not parsed.path.rstrip("/").endswith("/v1"):
         return f"{base}/v1"
     return base
+
+
+def sand_video_origin(base_url: str = "") -> str:
+    """Normalize Sand AI's official base URL to its API root while preserving custom gateways."""
+    base = (base_url or SAND_VIDEO_BASE_URL).strip().rstrip("/")
+    for suffix in ("/compatible/ark/api/v3", "/v2/generations", "/v2", "/v1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)].rstrip("/")
+            break
+    return base or SAND_VIDEO_BASE_URL
 
 
 def is_native_qwen_video_url(base_url: str) -> bool:
@@ -972,6 +992,198 @@ async def _generate_grok_video(
         raise TimeoutError("Grok video generation timed out")
 
 
+def _extract_sand_asset_id(response: httpx.Response) -> str:
+    """Extract the int64 asset ID losslessly from raw JSON text before falling back to json()."""
+    match = re.search(r'"id"\s*:\s*"?(\d+)"?', response.text)
+    if match:
+        return match.group(1)
+    body = _response_payload(response)
+    if isinstance(body, dict) and body.get("id") is not None:
+        asset_id = str(body["id"]).strip()
+        if asset_id.isdigit():
+            return asset_id
+    raise ValueError("Sand AI asset upload returned no asset id")
+
+
+async def _upload_sand_asset(
+    client: httpx.AsyncClient,
+    origin: str,
+    headers: dict[str, str],
+    value: dict[str, Any],
+    kind: str,
+) -> tuple[str, str]:
+    """Resolve an input media dict to `(asset_id | '', url_or_asset_uri)`.
+
+    External http(s) links pass straight through without an upload; base64 inputs upload
+    via `POST /v1/assets` so large video/audio files never hit inline payload restrictions
+    and work identically across the native `/v2/generations` and Ark-compatible routes.
+    """
+    url = external_media_url(value)
+    if url:
+        return "", url
+    if kind == "image":
+        data, mime_type = parse_reference(value)
+        filename = Path(str(value.get("name") or "reference.png")).name
+    elif kind == "video":
+        data, mime_type, filename = parse_media(value, {"video/mp4", "video/quicktime"}, MAX_MEDIA_BYTES)
+    else:
+        data, mime_type, filename = parse_media(value, {"audio/mpeg", "audio/wav", "audio/x-wav"}, SAND_MAX_AUDIO_BYTES)
+    ext = Path(filename).suffix or ("." + mime_type.split("/", 1)[-1].replace("jpeg", "jpg").replace("quicktime", "mov").replace("x-wav", "wav").replace("mpeg", "mp3"))
+    stem = Path(filename).stem or kind
+    response = await client.post(
+        f"{origin}/v1/assets",
+        headers=headers,
+        files={"file": (f"{stem}{ext}", data, mime_type)},
+    )
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(f"Sand AI asset upload status {exc.response.status_code}: {_provider_error(_response_payload(exc.response))[:220]}") from exc
+    asset_id = _extract_sand_asset_id(response)
+    return asset_id, f"asset://{asset_id}"
+
+
+async def _generate_sand_video(
+    api_key: str,
+    model: str,
+    prompt: str,
+    settings: VideoSettings | None,
+    quality: str | None,
+    duration: int,
+    prompt_extend: bool,
+    references: list[dict[str, Any]],
+    reference_videos: list[dict[str, Any]],
+    reference_audios: list[dict[str, Any]],
+    base_url: str,
+    output_audio: bool | None = None,
+    first_frame: dict[str, Any] | None = None,
+    last_frame: dict[str, Any] | None = None,
+) -> VideoResult:
+    """Sand AI official MAGI-2 video adapter.
+
+    Uses the native `POST /v2/generations` contract for text and omni-reference tasks
+    (up to 10 images, 5 videos, 5 audios, 20 total), and Sand AI's official Ark-compatible
+    `POST /compatible/ark/api/v3/contents/generations/tasks` endpoint when explicit
+    `first_frame` / `last_frame` slots are specified.
+    """
+    references = references or []
+    reference_videos = reference_videos or []
+    reference_audios = reference_audios or []
+    has_frames = bool(first_frame or last_frame)
+    if last_frame and not first_frame:
+        raise ValueError("MAGI-2 requires a first frame when a last frame is set")
+    if has_frames and (references or reference_videos or reference_audios):
+        raise ValueError("MAGI-2 does not mix start/end frames with general image, video, or audio references")
+    if len(references) + len(reference_videos) + len(reference_audios) > 20:
+        raise ValueError("MAGI-2 accepts at most 20 total reference assets per request")
+    resolution = (quality or (settings.resolution if settings else "1080p")).lower()
+    if resolution != "1080p":
+        raise ValueError("MAGI-2 only supports 1080p output")
+    ratio = settings.ratio if settings else "16:9"
+
+    origin = sand_video_origin(base_url)
+    headers = {"Authorization": f"Bearer {api_key.strip()}"}
+
+    async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as client:
+        if has_frames:
+            content: list[dict[str, Any]] = []
+            if prompt.strip():
+                content.append({"type": "text", "text": prompt})
+            assert first_frame is not None
+            _, first_uri = await _upload_sand_asset(client, origin, headers, first_frame, "image")
+            content.append({"type": "image_url", "role": "first_frame", "image_url": {"url": first_uri}})
+            if last_frame:
+                _, last_uri = await _upload_sand_asset(client, origin, headers, last_frame, "image")
+                content.append({"type": "image_url", "role": "last_frame", "image_url": {"url": last_uri}})
+            ark_payload: dict[str, Any] = {
+                "model": model.strip(),
+                "content": content,
+                "duration": duration,
+                "ratio": ratio,
+                "resolution": "1080p",
+            }
+            if output_audio is not None:
+                ark_payload["generate_audio"] = output_audio
+            if prompt_extend:
+                ark_payload["enhance_prompt"] = True
+            # Note: `watermark` is intentionally omitted; Sand AI's Ark endpoint rejects it with HTTP 400.
+            submit_url = f"{origin}/compatible/ark/api/v3/contents/generations/tasks"
+            response = await client.post(submit_url, headers=headers, json=ark_payload)
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ValueError(f"provider status {exc.response.status_code}: {_provider_error(_response_payload(exc.response))[:220]}") from exc
+            created = response.json()
+            task_id = str(created.get("id") or created.get("task_id") or "").strip()
+            if not task_id:
+                raise ValueError("MAGI-2 task creation returned no task id")
+            poll_url = f"{submit_url}/{quote(task_id, safe='')}"
+        else:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for item in references:
+                asset_id, media_url = await _upload_sand_asset(client, origin, headers, item, "image")
+                parts.append({"type": "reference_image", "image": {"assetId": asset_id} if asset_id else {"url": media_url}})
+            for item in reference_videos:
+                asset_id, media_url = await _upload_sand_asset(client, origin, headers, item, "video")
+                parts.append({"type": "reference_video", "video": {"assetId": asset_id} if asset_id else {"url": media_url}})
+            for item in reference_audios:
+                asset_id, media_url = await _upload_sand_asset(client, origin, headers, item, "audio")
+                parts.append({"type": "reference_audio", "audio": {"assetId": asset_id} if asset_id else {"url": media_url}})
+            v2_payload: dict[str, Any] = {
+                "model": model.strip(),
+                "parts": parts,
+                "duration": duration,
+                "aspectRatio": ratio,
+                "resolution": "1080p",
+            }
+            if output_audio is not None:
+                v2_payload["generateAudio"] = output_audio
+            if prompt_extend:
+                v2_payload["enhancePrompt"] = True
+            submit_url = f"{origin}/v2/generations"
+            response = await client.post(submit_url, headers=headers, json=v2_payload)
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ValueError(f"provider status {exc.response.status_code}: {_provider_error(_response_payload(exc.response))[:220]}") from exc
+            created = response.json()
+            task_id = str(created.get("id") or "").strip()
+            if not task_id:
+                raise ValueError("MAGI-2 generation returned no task id")
+            poll_url = f"{submit_url}/{quote(task_id, safe='')}"
+
+        deadline = time.monotonic() + GENERATION_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            await asyncio.sleep(SAND_POLL_INTERVAL_SECONDS)
+            task_response = await client.get(poll_url, headers=headers)
+            task_response.raise_for_status()
+            task = task_response.json()
+            status = str(task.get("status") or "").lower()
+            if status in {"succeeded", "completed", "success", "done"}:
+                output = task.get("output") if isinstance(task.get("output"), dict) else {}
+                content_obj = task.get("content") if isinstance(task.get("content"), dict) else {}
+                video_url = str(
+                    output.get("videoUrl")
+                    or output.get("video_url")
+                    or content_obj.get("video_url")
+                    or content_obj.get("videoUrl")
+                    or task.get("videoUrl")
+                    or task.get("video_url")
+                    or ""
+                ).strip()
+                if not video_url:
+                    raise ValueError("MAGI-2 task succeeded without a video URL")
+                download_headers = headers if urlparse(video_url)[:2] == urlparse(origin)[:2] else {}
+                video_response = await client.get(video_url, headers=download_headers)
+                video_response.raise_for_status()
+                if not video_response.content:
+                    raise ValueError("MAGI-2 returned an empty video")
+                return VideoResult(video_response.content)
+            if status in {"failed", "error", "canceled", "cancelled", "expired"}:
+                raise ValueError(f"MAGI-2 video task {status}: {_provider_error(task.get('error') or task)[:220]}")
+        raise TimeoutError("MAGI-2 video generation timed out")
+
+
 async def generate_video(
     provider: str,
     api_key: str,
@@ -1005,6 +1217,12 @@ async def generate_video(
         settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
         return await _generate_grok_video(
             api_key, model, prompt, settings, quality, duration, references, base_url, output_audio, first_frame, last_frame,
+        )
+    if provider == "sand":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_sand_video(
+            api_key, model, prompt, settings, quality, duration, prompt_extend, references, reference_videos, reference_audios,
+            base_url, output_audio, first_frame, last_frame,
         )
     reference = references[0] if references else None
     settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None

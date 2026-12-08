@@ -236,6 +236,30 @@ function defaultVideoCapabilities(provider: string, model = ""): VideoCapabiliti
       supportsStartEndFrames: supportsLastFrame,
     };
   }
+  if (provider === "sand") {
+    return {
+      qualities: ["1080p"],
+      fps: [],
+      aspectRatios: ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"],
+      promptExtend: true,
+      minDuration: 4,
+      maxDuration: 30,
+      referenceImages: true,
+      referenceImagesRequired: false,
+      maxReferenceImages: 10,
+      referenceVideo: true,
+      maxReferenceVideos: 5,
+      referenceVideosRequired: false,
+      referenceAudio: true,
+      maxReferenceAudios: 5,
+      referenceAudiosRequired: false,
+      audioParam: "with_audio",
+      audioDefault: true,
+      supportsFirstFrame: true,
+      supportsLastFrame: true,
+      supportsStartEndFrames: true,
+    };
+  }
   const isI2v = model.includes("-i2v");
   const isR2v = model.includes("-r2v");
   const isVideoEdit = model.includes("videoedit");
@@ -495,7 +519,12 @@ export function ModelConfigManager() {
       (provider === "qwen" &&
         (!baseUrl.trim() || baseUrl.trim() === "https://dashscope.aliyuncs.com/api/v1")) ||
       (provider === "doubao" &&
-        (!baseUrl.trim() || baseUrl.trim() === "https://ark.cn-beijing.volces.com/api/v3")));
+        (!baseUrl.trim() || baseUrl.trim() === "https://ark.cn-beijing.volces.com/api/v3")) ||
+      (provider === "sand" &&
+        (!baseUrl.trim() ||
+          ["https://api.sand.ai", "https://api.sand.ai/compatible/ark/api/v3"].includes(
+            baseUrl.trim().replace(/\/$/, "")
+          ))));
   const isMutating = (isSuperAdmin && officialQuery.isLoading) || userQuery.isLoading;
 
   const refreshConfigs = async () => {
@@ -594,7 +623,7 @@ export function ModelConfigManager() {
     setUnitPrice("0");
     setVideoPricingUnit("request");
     setImageMaxReferenceImages(4);
-    setVideoCapabilities(defaultVideoCapabilities(option.value));
+    setVideoCapabilities(defaultVideoCapabilities(option.value, option.modelSeries));
   };
 
   const onProviderChange = (nextProvider: string | null) => {
@@ -608,7 +637,7 @@ export function ModelConfigManager() {
     setBaseUrl(baseUrlForConnection(purpose, value, mode));
     setModelSeries(option.modelSeries);
     setModelOptions([]);
-    setVideoCapabilities(defaultVideoCapabilities(value));
+    setVideoCapabilities(defaultVideoCapabilities(value, option.modelSeries));
     setImageMaxReferenceImages(4);
     if (["edge", "system"].includes(value)) setApiKey("");
   };

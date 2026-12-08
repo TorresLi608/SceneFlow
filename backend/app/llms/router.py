@@ -116,7 +116,7 @@ class ImageResult:
 def pick_model(provider: str, requested: str = "") -> str:
     requested = requested.strip()
     if requested:
-        return requested.lower() if provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok"} else requested
+        return requested.lower() if provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok", "sand"} else requested
     return {
         "openai": "gpt-4o-mini",
         "deepseek": "deepseek-chat",

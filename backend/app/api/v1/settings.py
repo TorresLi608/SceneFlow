@@ -39,6 +39,9 @@ KNOWN_MODELS = {
         "doubao-seedance-2.0-mini",
         "doubao-seedance-2.5",
     ],
+    "sand": [
+        "magi-2",
+    ],
     "edge": ["zh-CN-XiaoxiaoNeural"],
     "system": ["Tingting", "zh"],
 }
@@ -126,6 +129,7 @@ async def discover_models(payload: dict[str, Any], _: int = Depends(current_user
         or not base_url
         or (provider == "qwen" and base_url == QWEN_NATIVE_MEDIA_BASE_URL)
         or (provider == "doubao" and base_url == "https://ark.cn-beijing.volces.com/api/v3")
+        or (provider == "sand" and base_url in {"https://api.sand.ai", "https://api.sand.ai/compatible/ark/api/v3"})
     ):
         return {"models": known_models}
     if provider not in {"qwen", "deepseek", "doubao", "openai", "gemini", "anthropic", "grok", "custom"}:
