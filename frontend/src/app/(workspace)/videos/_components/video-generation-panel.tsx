@@ -80,7 +80,7 @@ function selectedConfigPayload(config: UserConfig | undefined) {
 function isVideoConfig(config: UserConfig) {
   return (
     config.purpose === "video" &&
-    ["doubao", "qwen", "grok"].includes(config.provider) &&
+    ["doubao", "qwen", "grok", "sand"].includes(config.provider) &&
     config.isEnabled &&
     Boolean(config.modelSeries.trim())
   );
@@ -195,9 +195,10 @@ function VideoGenerationEditor({
     (config) => configSelectValue(config) === effectiveConfigId
   );
   const capabilities = selectedConfig?.videoCapabilities;
-  // Qwen uploads local files to temporary OSS and xAI accepts base64 data URIs directly, so
-  // both keep uploaded references; the other providers only take public URLs here.
-  const acceptsUploadedReferences = ["qwen", "grok"].includes(selectedConfig?.provider ?? "");
+  // Qwen uploads local files to temporary OSS, Sand AI uploads to `/v1/assets`, and xAI accepts
+  // base64 data URIs directly, so all three keep uploaded references; the other providers only
+  // take public URLs here.
+  const acceptsUploadedReferences = ["qwen", "grok", "sand"].includes(selectedConfig?.provider ?? "");
   const visibleReferences = acceptsUploadedReferences ? references : references.filter((item) => item.url);
   const visibleReferenceVideos = acceptsUploadedReferences
     ? referenceVideos

@@ -51,6 +51,10 @@ VIDEO_MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "grok-imagine-video-1.5": {"provider": "grok", "catalog": True, "supportsStartEndFrames": True, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "promptExtend": False, "minDuration": 1, "maxDuration": 15, "maxReferenceImages": 5, "maxReferenceVideos": 0, "maxReferenceAudios": 0, "audioParam": "with_audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": True},
     "grok-imagine-video-1.5-lite": {"provider": "grok", "catalog": True, "supportsStartEndFrames": False, "qualities": ["480p", "720p", "1080p"], "aspectRatios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "promptExtend": False, "minDuration": 1, "maxDuration": 15, "maxReferenceImages": 5, "maxReferenceVideos": 0, "maxReferenceAudios": 0, "audioParam": "with_audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": False},
     "grok-imagine-video": {"provider": "grok", "catalog": True, "supportsStartEndFrames": False, "qualities": ["480p", "720p"], "aspectRatios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "promptExtend": False, "minDuration": 1, "maxDuration": 15, "maxReferenceImages": 5, "maxReferenceVideos": 0, "maxReferenceAudios": 0, "audioParam": "with_audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": False},
+    # Sand AI's MAGI-2 official contract: fixed 1080p (25 fps service default, omitted on wire),
+    # 4–30 s, native audio track (`generate_audio`), start/end frames via the Ark-compatible task
+    # route, and omni-reference up to 10 images, 5 videos, and 5 audios (20 total per task).
+    "magi-2": {"provider": "sand", "catalog": True, "supportsStartEndFrames": True, "qualities": ["1080p"], "aspectRatios": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"], "promptExtend": True, "minDuration": 4, "maxDuration": 30, "maxReferenceImages": 10, "maxReferenceVideos": 5, "maxReferenceAudios": 5, "audioParam": "with_audio", "audioDefault": True, "supportsFirstFrame": True, "supportsLastFrame": True},
 }
 
 
@@ -131,6 +135,8 @@ def default_video_capabilities(provider: str, model: str = "") -> dict[str, Any]
             "supportsFirstFrame": True,
             "supportsLastFrame": False,
         }
+    if normalize_provider(provider) == "sand":
+        return default_video_capabilities("sand", "magi-2")
     return {
         "qualities": list(VIDEO_QUALITIES),
         "fps": [24],
@@ -302,6 +308,10 @@ def normalize_provider(value: str) -> str:
         "xai": "grok",
         "x-ai": "grok",
         "x.ai": "grok",
+        "sandai": "sand",
+        "sand-ai": "sand",
+        "sand.ai": "sand",
+        "magi": "sand",
     }.get(provider, provider)
 
 
@@ -327,7 +337,7 @@ def normalize_base_url(value: str) -> str:
 
 def normalize_model(provider: str, value: str) -> str:
     value = (value or "").strip()
-    return value.lower() if value and provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok"} else value
+    return value.lower() if value and provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok", "sand"} else value
 
 
 def validate_config_fields(purpose: str, provider: str, model: str, base_url: str = "") -> None:
@@ -348,8 +358,8 @@ def validate_config_fields(purpose: str, provider: str, model: str, base_url: st
             raise HTTPException(400, "custom provider requires baseUrl")
         return
     if purpose == "video":
-        if provider not in {"doubao", "gemini", "qwen", "grok"}:
-            raise HTTPException(400, "video purpose only supports provider doubao/gemini/qwen/grok")
+        if provider not in {"doubao", "gemini", "qwen", "grok", "sand"}:
+            raise HTTPException(400, "video purpose only supports provider doubao/gemini/qwen/grok/sand")
         if not model.strip():
             raise HTTPException(400, "video purpose requires modelSeries")
     elif purpose == "image":

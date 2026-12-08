@@ -62,18 +62,30 @@ def compile_prompt(
         if kind in VIDEO_KINDS:
             video_index += 1
             index = video_index
-            placeholder = f"<视频{index}>" if provider == "doubao" else VIDEO_PLACEHOLDER.format(index=index)
+            if provider == "doubao":
+                placeholder = f"<视频{index}>"
+            elif provider == "sand":
+                placeholder = f"@Video{index}"
+            else:
+                placeholder = VIDEO_PLACEHOLDER.format(index=index)
             media_type = "reference_video"
         elif kind in AUDIO_KINDS:
             audio_index += 1
             index = audio_index
-            placeholder = f"<音频{index}>" if provider == "doubao" else AUDIO_PLACEHOLDER.format(index=index)
+            if provider == "doubao":
+                placeholder = f"<音频{index}>"
+            elif provider == "sand":
+                placeholder = f"@Audio{index}"
+            else:
+                placeholder = AUDIO_PLACEHOLDER.format(index=index)
             media_type = "reference_audio"
         else:
             image_index += 1
             index = image_index
             if provider == "doubao":
                 placeholder = f"<图片{index}>"
+            elif provider == "sand":
+                placeholder = f"@Image{index}"
             else:
                 placeholder = IMAGE_PLACEHOLDER.format(index=index)
             media_type = "reference_image"

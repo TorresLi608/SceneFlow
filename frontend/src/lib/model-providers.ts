@@ -131,6 +131,13 @@ export const providerOptions: Record<ConfigPurpose, ProviderOption[]> = {
       baseUrl: "https://api.x.ai/v1",
       docsUrl: "https://docs.x.ai/developers/model-capabilities/video/generation",
     },
+    {
+      value: "sand",
+      label: "Sand AI",
+      modelSeries: "magi-2",
+      baseUrl: "https://api.sand.ai",
+      docsUrl: "https://platform.sand.ai/docs",
+    },
   ],
   audio: [
     {
@@ -158,6 +165,7 @@ const providerLabelKeyMap: Record<string, string> = {
   grok: "provider.grok",
   openai: "provider.openai",
   qwen: "provider.qwen",
+  sand: "provider.sand",
   system: "provider.system",
   edge: "provider.edge",
 };
