@@ -197,7 +197,9 @@ def _gemini_native_options(base_url: str) -> dict[str, Any]:
     version = urlparse(base).path.rsplit("/", 1)[-1]
     if version in {"v1", "v1beta", "v1beta1"}:
         return {"base_url": base.rsplit("/", 1)[0], "api_version": version}
-    return {"base_url": base}
+    # google-genai 3.x changed the Gemini Developer API default from v1beta to v1, which
+    # omits preview models and beta capabilities unless v1beta is requested explicitly.
+    return {"base_url": base, "api_version": "v1beta"}
 
 
 def _is_native_gemini_image_url(base_url: str = "") -> bool:
@@ -1046,6 +1048,9 @@ class ModelRouter:
             api_key=api_key.strip(),
             http_options={
                 "base_url": image_base_url_for("gemini", base_url),
+                # google-genai 3.x defaults Developer API calls to v1; image generation models
+                # and imageConfig/responseModalities require v1beta.
+                "api_version": "v1beta",
                 "timeout": GENERATION_TIMEOUT_SECONDS * 1000,
             },
         )

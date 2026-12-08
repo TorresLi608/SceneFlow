@@ -13,8 +13,6 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 from dashscope.aigc.video_synthesis import VideoSynthesis
 from dashscope.utils.oss_utils import OssUtils
-from google import genai
-from google.genai import types
 
 from app.llms.router import is_native_dashscope_host
 from app.services.config_service import is_omni_video_model, normalize_provider
@@ -576,62 +574,114 @@ async def _generate_gemini_video(
     reference: dict[str, Any] | None,
     base_url: str,
 ) -> VideoResult:
+    """Veo on Gemini Developer API (`v1beta` predictLongRunning + operations + file download).
+
+    Uses direct REST instead of `google-genai`'s `models.generate_videos` because
+    `google-genai` 3.x restricts that SDK helper to Vertex / Enterprise mode and
+    rejects Gemini Developer API clients before any network request.
+    """
     if not is_native_gemini_video_url(base_url):
         return await _generate_relay_video(api_key, model, prompt, settings, quality, duration, reference, base_url)
-    client = genai.Client(
-        api_key=api_key.strip(),
-        http_options={
-            "base_url": gemini_video_base_url(base_url),
-            "timeout": GENERATION_TIMEOUT_SECONDS * 1000,
-        },
-    )
+    base = gemini_video_base_url(base_url) + "/v1beta"
+    headers = {"x-goog-api-key": api_key.strip()}
+    model_id = model.strip().removeprefix("models/")
+    instance: dict[str, Any] = {"prompt": prompt}
+    parameters: dict[str, Any] = {
+        "sampleCount": 1,
+        "durationSeconds": duration,
+        # Gemini Developer API rejects fps even when it is 24. Older saved
+        # configurations may still declare it; leave the provider default.
+    }
+    if settings:
+        parameters["aspectRatio"] = settings.ratio
+    resolution = quality or (settings.resolution if settings else None)
+    if resolution:
+        parameters["resolution"] = resolution
+
     try:
-        image = None
-        if reference:
-            reference_url = external_media_url(reference)
-            if reference_url:
-                async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as http:
-                    response = await http.get(reference_url)
-                    response.raise_for_status()
-                    data = response.content
-                    mime_type = response.headers.get("content-type", "image/jpeg").split(";", 1)[0]
-                if mime_type not in {"image/png", "image/jpeg", "image/webp"} or not data or len(data) > MAX_IMAGE_BYTES:
-                    raise ValueError("reference image URL must point to a PNG, JPEG, or WebP image under 10MB")
+        async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), httpx.AsyncClient(
+            timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=False
+        ) as client:
+            if reference:
+                reference_url = external_media_url(reference)
+                if reference_url:
+                    image_response = await client.get(reference_url, follow_redirects=True)
+                    image_response.raise_for_status()
+                    data = image_response.content
+                    mime_type = image_response.headers.get("content-type", "image/jpeg").split(";", 1)[0]
+                    if mime_type not in {"image/png", "image/jpeg", "image/webp"} or not data or len(data) > MAX_IMAGE_BYTES:
+                        raise ValueError("reference image URL must point to a PNG, JPEG, or WebP image under 10MB")
+                else:
+                    data, mime_type = parse_reference(reference)
+                instance["image"] = {
+                    "bytesBase64Encoded": base64.b64encode(data).decode("ascii"),
+                    "mimeType": mime_type,
+                }
+
+            submit_response = await client.post(
+                f"{base}/models/{quote(model_id, safe='')}:predictLongRunning",
+                headers=headers,
+                json={"instances": [instance], "parameters": parameters},
+            )
+            try:
+                submit_response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                raise ValueError(
+                    f"Gemini video task creation status {exc.response.status_code}: {_provider_error(_response_payload(exc.response))[:220]}"
+                ) from exc
+            operation = submit_response.json()
+            if not isinstance(operation, dict):
+                raise ValueError("Gemini video task creation returned an invalid operation")
+            operation_name = str(operation.get("name") or "").strip().lstrip("/")
+            if not operation_name:
+                raise ValueError("Gemini video task creation returned no operation name")
+
+            while not operation.get("done"):
+                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                poll_response = await client.get(f"{base}/{operation_name}", headers=headers)
+                poll_response.raise_for_status()
+                operation = poll_response.json()
+                if not isinstance(operation, dict):
+                    raise ValueError("Gemini video polling returned an invalid operation")
+
+            if operation.get("error"):
+                raise ValueError(f"Gemini video task failed: {_provider_error(operation['error'])[:220]}")
+
+            result = operation.get("response") or operation.get("result") or {}
+            video_response_obj = result.get("generateVideoResponse") if isinstance(result, dict) else None
+            samples = (
+                (video_response_obj.get("generatedSamples") if isinstance(video_response_obj, dict) else None)
+                or (result.get("generatedVideos") if isinstance(result, dict) else None)
+                or []
+            )
+            video = (samples[0].get("video") if samples and isinstance(samples[0], dict) else None) or {}
+            if not isinstance(video, dict) or not (video.get("bytesBase64Encoded") or video.get("uri")):
+                raise ValueError("Gemini task completed without a video")
+
+            if video.get("bytesBase64Encoded"):
+                try:
+                    data = base64.b64decode(video["bytesBase64Encoded"], validate=True)
+                except (ValueError, TypeError) as exc:
+                    raise ValueError("Gemini returned invalid video data") from exc
             else:
-                data, mime_type = parse_reference(reference)
-            image = types.Image(image_bytes=data, mime_type=mime_type)
-        operation = await client.aio.models.generate_videos(
-            model=model,
-            prompt=prompt,
-            image=image,
-            config=types.GenerateVideosConfig(
-                number_of_videos=1,
-                duration_seconds=duration,
-                aspect_ratio=settings.ratio if settings else None,
-                resolution=quality or (settings.resolution if settings else None),
-                # Gemini Developer API rejects fps even when it is 24. Older saved
-                # configurations may still declare it; leave the provider default.
-            ),
-        )
-        deadline = time.monotonic() + GENERATION_TIMEOUT_SECONDS
-        while not operation.done and time.monotonic() < deadline:
-            await asyncio.sleep(POLL_INTERVAL_SECONDS)
-            operation = await client.aio.operations.get(operation=operation)
-        if not operation.done:
-            raise TimeoutError("Gemini video generation timed out")
-        if operation.error:
-            raise ValueError(f"Gemini video task failed: {_provider_error(operation.error)[:220]}")
-        result = operation.result or operation.response
-        generated_videos = result.generated_videos if result else None
-        if not generated_videos or not generated_videos[0].video:
-            raise ValueError("Gemini task completed without a video")
-        video = generated_videos[0].video
-        data = video.video_bytes or await client.aio.files.download(file=video)
-        if not data:
-            raise ValueError("Gemini returned an empty video")
-        return VideoResult(data)
-    finally:
-        await client.aio.aclose()
+                uri = urljoin(base + "/", str(video["uri"]))
+                # Re-check origin on every redirect hop so x-goog-api-key never leaks cross-origin.
+                for _ in range(6):
+                    download_headers = headers if urlparse(uri)[:2] == urlparse(base)[:2] else {}
+                    video_response = await client.get(uri, headers=download_headers)
+                    if video_response.is_redirect and video_response.headers.get("location"):
+                        uri = urljoin(uri, video_response.headers["location"])
+                        continue
+                    video_response.raise_for_status()
+                    data = video_response.content
+                    break
+                else:
+                    raise ValueError("Gemini video download has too many redirects")
+            if not data:
+                raise ValueError("Gemini returned an empty video")
+            return VideoResult(data)
+    except TimeoutError as exc:
+        raise TimeoutError("Gemini video generation timed out") from exc
 
 
 async def _generate_omni_video(

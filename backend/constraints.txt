@@ -24,7 +24,7 @@ fastapi==0.165.0
 filetype==1.2.0
 frozenlist==1.8.0
 google-auth==2.63.1
-google-genai==2.34.0
+google-genai==3.8.0
 h11==0.16.0
 httpcore==1.0.9
 httpcore2==2.17.0
@@ -39,7 +39,7 @@ jsonpointer==3.1.1
 langchain==1.5.2
 langchain-anthropic==1.7.13
 langchain-core==1.8.5
-langchain-google-genai==4.4.3
+langchain-google-genai==4.5.4
 langchain-openai==1.8.5
 langchain-protocol==0.0.22
 langgraph==1.2.25

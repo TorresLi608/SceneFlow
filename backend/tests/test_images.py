@@ -130,12 +130,56 @@ def test_gemini_image_uses_generate_content_without_duplicate_api_version() -> N
     assert result.data == b"png"
     assert client.call_args.kwargs["http_options"] == {
         "base_url": "https://generativelanguage.googleapis.com",
+        "api_version": "v1beta",
         "timeout": GENERATION_TIMEOUT_SECONDS * 1000,
     }
     request = generate.call_args.kwargs
     assert request["config"].response_modalities == ["TEXT", "IMAGE"]
     assert request["config"].image_config.aspect_ratio == "16:9"
     assert request["contents"][1].inline_data.data == b"jpeg"
+
+
+def test_gemini_image_real_sdk_targets_v1beta_over_httpx2() -> None:
+    import httpx2
+    from google import genai
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        assert request.url.path == "/v1beta/models/gemini-3.1-flash-image:generateContent"
+        return httpx2.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(b"png-bytes").decode()}}
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    original_client = genai.Client
+
+    def client_factory(**kwargs):
+        kwargs["http_options"]["async_client_args"] = {"transport": httpx2.MockTransport(handler)}
+        return original_client(**kwargs)
+
+    with patch("app.llms.router.genai.Client", side_effect=client_factory):
+        result = asyncio.run(
+            ModelRouter()._generate_gemini_image(
+                "test-key", "gemini-3.1-flash-image", "draw it", [], "16:9", "2K",
+                "https://generativelanguage.googleapis.com/v1beta",
+            )
+        )
+
+    assert result.data == b"png-bytes" and result.format == "png"
+    assert len(seen) == 1
 
 
 def test_openai_image_does_not_retry_provider_errors() -> None:
@@ -471,6 +515,7 @@ if __name__ == "__main__":
     test_generate_image_enforces_configured_reference_limit()
     test_official_image_requires_balance_but_personal_config_does_not()
     test_gemini_image_uses_generate_content_without_duplicate_api_version()
+    test_gemini_image_real_sdk_targets_v1beta_over_httpx2()
     test_openai_image_does_not_retry_provider_errors()
     test_openai_compatible_image_downloads_url_response()
     test_openai_compatible_image_accepts_data_url_response()

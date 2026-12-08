@@ -6,7 +6,6 @@ import json
 from unittest.mock import patch
 
 import httpx2 as httpx
-import httpx as gemini_httpx
 from google import genai
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
@@ -49,11 +48,9 @@ def test_agent_protocols_on_the_wire() -> None:
             assert body["tools"], body
             if len(requests) == 2:
                 assert "tool evidence" in json.dumps(body), body
-            response_type = gemini_httpx.Response if protocol == "gemini" else httpx.Response
-            return response_type(200, json=response_body(protocol, model_name, len(requests) == 1))
+            return httpx.Response(200, json=response_body(protocol, model_name, len(requests) == 1))
 
-        transport_type = gemini_httpx.MockTransport if protocol == "gemini" else httpx.MockTransport
-        transport = transport_type(handler)
+        transport = httpx.MockTransport(handler)
         async with httpx.AsyncClient(transport=transport) as client:
             with ExitStack() as stack:
                 stack.enter_context(patch("app.llms.router.ChatOpenAI", side_effect=lambda **kwargs: ChatOpenAI(**kwargs, http_async_client=client)))
@@ -174,15 +171,15 @@ def test_model_discovery_protocols() -> None:
             assert request.method == "GET" and request.url.path == "/v1/models", request.url
             requests.append(request)
             if protocol == "gemini":
-                return gemini_httpx.Response(200, json={"models": [{"name": "models/test-model"}]})
+                return httpx.Response(200, json={"models": [{"name": "models/test-model"}]})
             return httpx.Response(200, json={"data": [{"id": "test-model", "object": "model", "created": 1}], "has_more": False})
 
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client, gemini_httpx.AsyncClient(transport=gemini_httpx.MockTransport(handler)) as native_client:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             native_factory = genai.Client
             with ExitStack() as stack:
                 stack.enter_context(patch("app.llms.router.AsyncOpenAI", side_effect=lambda **kwargs: AsyncOpenAI(**kwargs, http_client=client)))
                 stack.enter_context(patch("app.llms.router.AsyncAnthropic", side_effect=lambda **kwargs: AsyncAnthropic(**kwargs, http_client=client)))
-                stack.enter_context(patch("app.llms.router.genai.Client", side_effect=lambda **kwargs: native_factory(api_key=kwargs["api_key"], http_options=kwargs["http_options"].model_copy(update={"httpx_async_client": native_client}))))
+                stack.enter_context(patch("app.llms.router.genai.Client", side_effect=lambda **kwargs: native_factory(api_key=kwargs["api_key"], http_options=kwargs["http_options"].model_copy(update={"httpx_async_client": client}))))
                 result = await ModelRouter().list_models("custom", "test-secret", "https://relay.test/v1", api_protocol=protocol)
         assert result == ["test-model"] and len(requests) == 1, result
 
