@@ -10,6 +10,7 @@ from app.services.media_service import (
     DEFAULT_CELL_WIDTH,
     LABEL_HEIGHT,
     SheetCell,
+    compress_image_preserving_clarity,
     compress_under,
     grid_columns,
     merge_images,
@@ -115,6 +116,54 @@ def test_transparency_is_flattened_instead_of_turning_black() -> None:
     assert all(channel > 200 for channel in pixel), pixel
 
 
+def test_clarity_compression_preserves_resolution_and_transparency() -> None:
+    # 未超限的图片原样返回，不做重编码。
+    small = _png(64, 64)
+    same_data, same_mime, same_ext = compress_image_preserving_clarity(small, "image/png", limit=10 * 1024 * 1024)
+    assert same_data is small and same_mime == "image/png" and same_ext == "png"
+
+    # 超限的常规细节 PNG 优先保留原分辨率并转为高清晰度 JPEG。
+    photo = Image.new("RGB", (900, 700))
+    photo_pixels = photo.load()
+    assert photo_pixels is not None
+    for y in range(700):
+        for x in range(900):
+            photo_pixels[x, y] = ((x * 255) // 900, (y * 255) // 700, ((x + y) * 3) % 256)
+    png_buf = BytesIO()
+    photo.save(png_buf, format="PNG", compress_level=0)
+    big_png = png_buf.getvalue()
+    # 设定上限小于无损 PNG 体积、大于高质量 JPEG 体积，验证保留 900x700 原尺寸。
+    limit = len(big_png) // 3
+    compressed, mime, ext = compress_image_preserving_clarity(big_png, "image/png", limit=limit)
+    assert len(compressed) <= limit
+    assert mime == "image/jpeg" and ext == "jpg"
+    decoded = Image.open(BytesIO(compressed))
+    assert decoded.size == (900, 700)
+
+    # 含透明通道的超限 PNG 优先保留为 WebP 透明图。
+    alpha_img = Image.new("RGBA", (600, 600), (0, 0, 0, 0))
+    for x in range(100, 500):
+        for y in range(100, 500):
+            alpha_img.putpixel((x, y), ((x * 7) % 256, (y * 13) % 256, ((x + y) * 5) % 256, 200))
+    alpha_buf = BytesIO()
+    alpha_img.save(alpha_buf, format="PNG", compress_level=0)
+    big_alpha = alpha_buf.getvalue()
+    alpha_limit = len(big_alpha) // 3
+    alpha_compressed, alpha_mime, alpha_ext = compress_image_preserving_clarity(big_alpha, "image/png", limit=alpha_limit)
+    assert len(alpha_compressed) <= alpha_limit
+    assert alpha_mime == "image/webp" and alpha_ext == "webp"
+    alpha_decoded = Image.open(BytesIO(alpha_compressed))
+    assert alpha_decoded.mode == "RGBA"
+
+    # 极紧上限（高熵噪点图）触发温和缩放后仍能收敛到上限以内。
+    noisy_buf = BytesIO()
+    Image.open(BytesIO(_noisy_jpeg(900, 700))).save(noisy_buf, format="PNG")
+    tight_compressed, _, _ = compress_image_preserving_clarity(noisy_buf.getvalue(), "image/png", limit=40_000)
+    assert len(tight_compressed) <= 40_000
+    tight_decoded = Image.open(BytesIO(tight_compressed))
+    assert tight_decoded.width > 0 and tight_decoded.width < 900
+
+
 if __name__ == "__main__":
     test_sources_are_scaled_to_one_width_before_tiling()
     test_a_smaller_source_is_not_upscaled()
@@ -125,4 +174,5 @@ if __name__ == "__main__":
     test_an_undecodable_cell_is_skipped_rather_than_failing_the_batch()
     test_merging_nothing_readable_is_an_error()
     test_transparency_is_flattened_instead_of_turning_black()
+    test_clarity_compression_preserves_resolution_and_transparency()
     print("test_media_service ok")

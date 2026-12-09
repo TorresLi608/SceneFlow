@@ -16,7 +16,8 @@ import httpx
 from openai import AsyncOpenAI, RateLimitError
 from PIL import Image
 
-from app.api.v1.images import generate_image
+from app.api.v1.images import generate_image, parse_reference
+from app.services.chat_service import normalize_chat_attachments
 from app.core import database
 from app.core.database import db, init_db
 from app.llms.router import GENERATION_TIMEOUT_SECONDS, GPT_IMAGE_2_SIZES, ModelRouter, _grok_image_aspect, _grok_image_resolution, _is_native_qwen_image_url, _openai_image_size, _qwen_image_size, _qwen_image_url, image_base_url_for, supports_custom_image_size, supports_image_gif
@@ -536,6 +537,57 @@ def test_grok_relay_image_uses_openai_compatibility() -> None:
     assert "extra_body" not in generate.call_args.kwargs
 
 
+def test_oversized_reference_and_chat_images_are_auto_compressed_under_limit() -> None:
+    import random
+    from fastapi import HTTPException
+
+    # 生成一张高熵无损 PNG，确保体积大于测试阈值，用于验证后端兜底压缩路径。
+    rng = random.Random(7)
+    pixels = bytes(rng.getrandbits(8) for _ in range(512 * 512 * 3))
+    png_buf = BytesIO()
+    Image.frombytes("RGB", (512, 512), pixels).save(png_buf, format="PNG")
+    raw_png = png_buf.getvalue()
+    data_url = "data:image/png;base64," + base64.b64encode(raw_png).decode("ascii")
+    test_limit = len(raw_png) // 2
+
+    with patch("app.api.v1.images.MAX_UPLOAD_IMAGE_BYTES", test_limit):
+        name, compressed_bytes, mime_type = parse_reference({"name": "big.png", "data": data_url}, 1)
+    assert name == "big.png"
+    assert len(compressed_bytes) <= test_limit
+    assert mime_type == "image/jpeg"
+
+    with patch("app.services.chat_service.MAX_UPLOAD_IMAGE_BYTES", test_limit):
+        attachments = normalize_chat_attachments(
+            [
+                {
+                    "id": "att-1",
+                    "type": "image",
+                    "name": "big.png",
+                    "contentType": "image/png",
+                    "content": [{"type": "image", "image": data_url, "filename": "big.png"}],
+                }
+            ]
+        )
+    part = attachments[0]["content"][0]
+    assert part["image"].startswith("data:image/jpeg;base64,")
+    decoded = base64.b64decode(part["image"].split(",", 1)[1])
+    assert len(decoded) <= test_limit
+
+    # 单张接近 10MB（base64 > 8M 字符）的对话图片不应触发旧的 8M 总字符限制，但超大纯文本附件仍受限。
+    large_fake_b64 = base64.b64encode(b"\x89PNG" + b"\x00" * (7 * 1024 * 1024)).decode("ascii")
+    large_image_attachments = normalize_chat_attachments(
+        [{"type": "image", "name": "7mb.png", "content": [{"type": "image", "image": f"data:image/png;base64,{large_fake_b64}"}]}]
+    )
+    assert len(large_image_attachments) == 1
+
+    try:
+        normalize_chat_attachments([{"type": "file", "name": "huge.txt", "content": [{"type": "text", "text": "x" * 8_000_001}]}])
+    except HTTPException as exc:
+        assert exc.status_code == 400
+    else:
+        raise AssertionError("expected oversized text attachment to fail")
+
+
 if __name__ == "__main__":
     test_generate_image_records_usage_without_references()
     test_generate_image_enforces_configured_reference_limit()
@@ -557,3 +609,4 @@ if __name__ == "__main__":
     test_grok_native_image_sends_xai_fields_instead_of_openai_size()
     test_grok_native_edit_posts_json_and_downloads_the_result()
     test_grok_relay_image_uses_openai_compatibility()
+    test_oversized_reference_and_chat_images_are_auto_compressed_under_limit()
