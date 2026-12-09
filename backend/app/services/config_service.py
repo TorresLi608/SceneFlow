@@ -405,9 +405,28 @@ def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | Non
     else:
         api_key = str(payload.get("apiKey", "")).strip()
     validate_config_fields(purpose, provider, model, base_url)
+    normalized_model = model.lower()
+    if purpose == "image" and provider == "gemini":
+        if normalized_model.startswith("gemini-2.5-flash-image"):
+            default_image_limit = 3
+        elif normalized_model.startswith((
+            "gemini-nano-banana-3",
+            "nano-banana-3",
+            "gemini-nano-banana-2.1",
+            "nano-banana-2.1",
+            "gemini-3.1-flash-image",
+            "gemini-3.1-flash-lite-image",
+            "gemini-3-pro-image",
+            "nano-banana-pro",
+        )):
+            default_image_limit = 14
+        else:
+            default_image_limit = 4
+    else:
+        default_image_limit = 4
     raw_image_limit = payload.get(
         "imageMaxReferenceImages",
-        current.image_max_reference_images if current and current.image_max_reference_images is not None else 4,
+        current.image_max_reference_images if current and current.image_max_reference_images is not None else default_image_limit,
     )
     try:
         image_max_reference_images = int(raw_image_limit)

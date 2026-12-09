@@ -20,7 +20,7 @@ from app.api.v1.images import generate_image, parse_reference
 from app.services.chat_service import normalize_chat_attachments
 from app.core import database
 from app.core.database import db, init_db
-from app.llms.router import GENERATION_TIMEOUT_SECONDS, GPT_IMAGE_2_SIZES, ModelRouter, _grok_image_aspect, _grok_image_resolution, _is_native_qwen_image_url, _openai_image_size, _qwen_image_size, _qwen_image_url, image_base_url_for, supports_custom_image_size, supports_image_gif
+from app.llms.router import GENERATION_TIMEOUT_SECONDS, GPT_IMAGE_2_SIZES, ModelRouter, _gemini_image_size, _grok_image_aspect, _grok_image_resolution, _is_native_qwen_image_url, _openai_image_size, _qwen_image_size, _qwen_image_url, image_base_url_for, is_nano_banana_3_model, supports_custom_image_size, supports_image_gif
 from app.models import User
 from app.utils.common import now
 
@@ -588,6 +588,219 @@ def test_oversized_reference_and_chat_images_are_auto_compressed_under_limit() -
         raise AssertionError("expected oversized text attachment to fail")
 
 
+def test_nano_banana_3_wire_contract_and_endpoint_validation() -> None:
+    import httpx2
+    from fastapi import HTTPException
+    from google import genai
+    from app.services.config_service import normalize_config_payload
+
+    assert is_nano_banana_3_model("gemini", "gemini-nano-banana-3")
+    assert is_nano_banana_3_model("gemini", "nano-banana-3")
+    assert not is_nano_banana_3_model("gemini", "gemini-3-pro-image")
+    assert not is_nano_banana_3_model("openai", "gemini-nano-banana-3")
+
+    assert _gemini_image_size("512", "gemini-nano-banana-3") == "512"
+    assert _gemini_image_size("8K", "gemini-nano-banana-3") == "8K"
+    assert _gemini_image_size("512", "gemini-nano-banana-2.1") == "512"
+    assert _gemini_image_size("512", "gemini-3.1-flash-image") == "512"
+    assert _gemini_image_size("512", "gemini-3.1-flash-lite-image") == "512"
+    assert _gemini_image_size("8K", "gemini-3-pro-image") == "2K"
+    assert _gemini_image_size("2K", "gemini-2.5-flash-image") is None
+
+    # 新增配置时按模型能力自动填充默认参考图数量。
+    nb3_normalized = normalize_config_payload(
+        {"purpose": "image", "provider": "gemini", "modelSeries": "gemini-nano-banana-3", "apiKey": "AIza-test-key"}
+    )
+    assert nb3_normalized["image_max_reference_images"] == 14
+    nb21_normalized = normalize_config_payload(
+        {"purpose": "image", "provider": "gemini", "modelSeries": "gemini-nano-banana-2.1", "apiKey": "AIza-test-key"}
+    )
+    assert nb21_normalized["image_max_reference_images"] == 14
+    g25_normalized = normalize_config_payload(
+        {"purpose": "image", "provider": "gemini", "modelSeries": "gemini-2.5-flash-image", "apiKey": "AIza-test-key"}
+    )
+    assert g25_normalized["image_max_reference_images"] == 3
+
+    seen_bodies: list[dict] = []
+    svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><g id="bg"/></svg>'
+    png_buf = BytesIO()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(png_buf, format="PNG")
+    png_bytes = png_buf.getvalue()
+
+    def make_client(parts_payload: list[dict]):
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            seen_bodies.append(json.loads(request.content))
+            return httpx2.Response(
+                200,
+                json={"candidates": [{"content": {"role": "model", "parts": parts_payload}}]},
+            )
+
+        real_client = genai.Client
+
+        def build_client(*, api_key: str, http_options: dict):
+            http_options = dict(http_options)
+            http_options["async_client_args"] = {"transport": httpx2.MockTransport(handler)}
+            return real_client(api_key=api_key, http_options=http_options)
+
+        return build_client
+
+    # 1) 8K + transparent background
+    png_part = [{"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_bytes).decode()}}]
+    with patch("app.llms.router.genai.Client", side_effect=make_client(png_part)):
+        res = asyncio.run(
+            ModelRouter().generate_image(
+                "AIza-key",
+                "gemini-nano-banana-3",
+                "a floating banana icon",
+                "16:9",
+                "8K",
+                "",
+                "gemini",
+                background="transparent",
+            )
+        )
+    assert res.format == "png" and res.data == png_bytes
+    img_cfg = seen_bodies[-1]["generationConfig"]["imageConfig"]
+    assert img_cfg == {"imageSize": "8K", "aspectRatio": "16:9", "background": "TRANSPARENT"}
+
+    # 2) UPSCALE task omits aspectRatio and accepts empty prompt with reference
+    with patch("app.llms.router.genai.Client", side_effect=make_client(png_part)):
+        res = asyncio.run(
+            ModelRouter().edit_image(
+                "AIza-key",
+                "gemini-nano-banana-3",
+                "",
+                [("ref.png", png_bytes, "image/png")],
+                "16:9",
+                "8K",
+                "",
+                "gemini",
+                image_task="upscale",
+            )
+        )
+    assert res.format == "png"
+    img_cfg = seen_bodies[-1]["generationConfig"]["imageConfig"]
+    assert img_cfg == {"imageSize": "8K", "task": "UPSCALE"}
+    assert "aspectRatio" not in img_cfg
+
+    # 3) SVG_LAYERING prefers image/svg+xml and keeps raster preview_data
+    svg_parts = [
+        {"inlineData": {"mimeType": "image/png", "data": base64.b64encode(png_bytes).decode()}},
+        {"inlineData": {"mimeType": "image/svg+xml", "data": base64.b64encode(svg_bytes).decode()}},
+    ]
+    with patch("app.llms.router.genai.Client", side_effect=make_client(svg_parts)):
+        res = asyncio.run(
+            ModelRouter().generate_image(
+                "AIza-key",
+                "gemini-nano-banana-3",
+                "minimalist vector badge",
+                "1:1",
+                "2K",
+                "",
+                "gemini",
+                image_task="svg_layering",
+            )
+        )
+    assert res.format == "svg" and res.data == svg_bytes and res.preview_data == png_bytes
+    img_cfg = seen_bodies[-1]["generationConfig"]["imageConfig"]
+    assert img_cfg == {"imageSize": "2K", "aspectRatio": "1:1", "task": "SVG_LAYERING"}
+
+    # 3b) gemini-2.5-flash-image 省略 imageSize；不支持的比例 9:21 也会被省略
+    with patch("app.llms.router.genai.Client", side_effect=make_client(png_part)):
+        asyncio.run(
+            ModelRouter().generate_image(
+                "AIza-key", "gemini-2.5-flash-image", "a studio lamp", "16:9", "2K", "", "gemini"
+            )
+        )
+    assert seen_bodies[-1]["generationConfig"]["imageConfig"] == {"aspectRatio": "16:9"}
+
+    with patch("app.llms.router.genai.Client", side_effect=make_client(png_part)):
+        asyncio.run(
+            ModelRouter().generate_image(
+                "AIza-key", "gemini-2.5-flash-image", "a studio lamp", "auto", "2K", "", "gemini"
+            )
+        )
+    assert "imageConfig" not in seen_bodies[-1]["generationConfig"]
+
+    with patch("app.llms.router.genai.Client", side_effect=make_client(png_part)):
+        asyncio.run(
+            ModelRouter().generate_image(
+                "AIza-key", "gemini-nano-banana-2.1", "tall poster", "9:21", "512", "", "gemini"
+            )
+        )
+    assert seen_bodies[-1]["generationConfig"]["imageConfig"] == {"imageSize": "512"}
+
+    # 4) Endpoint validation: non-NB3 rejects 8K/background/task; upscale requires reference and allows empty prompt
+    nb3_cfg = {"provider": "gemini", "model": "gemini-nano-banana-3", "apiKey": "AIza-key", "baseUrl": "", "imageMaxReferenceImages": 14, "source": "user", "configId": 1, "officialConfigId": None}
+    nb21_cfg = {"provider": "gemini", "model": "gemini-nano-banana-2.1", "apiKey": "AIza-key", "baseUrl": "", "imageMaxReferenceImages": 14, "source": "user", "configId": 3, "officialConfigId": None}
+    old_cfg = {"provider": "gemini", "model": "gemini-3-pro-image", "apiKey": "AIza-key", "baseUrl": "", "imageMaxReferenceImages": 4, "source": "user", "configId": 2, "officialConfigId": None}
+    ref_data_url = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+
+    with patch("app.api.v1.images.active_model_config", return_value=old_cfg), patch("app.api.v1.images.require_model_balance"):
+        for bad_payload in (
+            {"prompt": "hi", "resolution": "512"},
+            {"prompt": "hi", "resolution": "8K"},
+            {"prompt": "hi", "background": "transparent"},
+            {"prompt": "hi", "imageTask": "svg_layering"},
+        ):
+            try:
+                asyncio.run(generate_image(bad_payload, user_id=1))
+            except HTTPException as exc:
+                assert exc.status_code == 400
+            else:
+                raise AssertionError(f"expected 400 for {bad_payload}")
+
+    # gemini-nano-banana-2.1 允许 512 清晰度，且 9:21 比例会被规范化为 auto
+    gen_mock = AsyncMock(return_value=SimpleNamespace(data=png_bytes, format="png", preview_data=None))
+    persist_nb21 = Mock(return_value={"id": "rec-21", "url": "/signed/rec-21", "options": {}})
+    with (
+        patch("app.api.v1.images.active_model_config", return_value=nb21_cfg),
+        patch("app.api.v1.images.require_model_balance"),
+        patch("app.api.v1.images.record_usage"),
+        patch("app.api.v1.images.models.generate_image", gen_mock),
+        patch("app.api.v1.images.persist_image", persist_nb21),
+    ):
+        asyncio.run(generate_image({"prompt": "hi", "resolution": "512", "ratio": "9:21"}, user_id=1))
+    assert persist_nb21.call_args.kwargs["options"] == {"resolution": "512", "ratio": "auto", "outputFormat": "png"}
+
+    with patch("app.api.v1.images.active_model_config", return_value=nb3_cfg), patch("app.api.v1.images.require_model_balance"):
+        try:
+            asyncio.run(generate_image({"prompt": "", "imageTask": "upscale", "resolution": "4K"}, user_id=1))
+        except HTTPException as exc:
+            assert exc.status_code == 400
+        else:
+            raise AssertionError("expected upscale without reference to return 400")
+
+    edit_mock = AsyncMock(return_value=SimpleNamespace(data=png_bytes, format="png", preview_data=None))
+    persist_mock = Mock(return_value={"id": "rec-1", "url": "/signed/rec-1", "options": {}})
+    with (
+        patch("app.api.v1.images.active_model_config", return_value=nb3_cfg),
+        patch("app.api.v1.images.require_model_balance"),
+        patch("app.api.v1.images.record_usage"),
+        patch("app.api.v1.images.models.edit_image", edit_mock),
+        patch("app.api.v1.images.persist_image", persist_mock),
+    ):
+        asyncio.run(
+            generate_image(
+                {
+                    "prompt": "",
+                    "imageTask": "upscale",
+                    "resolution": "8K",
+                    "ratio": "16:9",
+                    "references": [{"name": "ref.png", "data": ref_data_url}],
+                },
+                user_id=1,
+            )
+        )
+    assert edit_mock.call_args.kwargs["image_task"] == "upscale"
+    assert persist_mock.call_args.kwargs["options"] == {
+        "resolution": "8K",
+        "ratio": "auto",
+        "outputFormat": "png",
+        "imageTask": "upscale",
+    }
+
+
 if __name__ == "__main__":
     test_generate_image_records_usage_without_references()
     test_generate_image_enforces_configured_reference_limit()
@@ -610,3 +823,4 @@ if __name__ == "__main__":
     test_grok_native_edit_posts_json_and_downloads_the_result()
     test_grok_relay_image_uses_openai_compatibility()
     test_oversized_reference_and_chat_images_are_auto_compressed_under_limit()
+    test_nano_banana_3_wire_contract_and_endpoint_validation()

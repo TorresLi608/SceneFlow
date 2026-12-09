@@ -111,6 +111,7 @@ class TextResult:
 class ImageResult:
     data: bytes
     format: str = "png"
+    preview_data: bytes | None = None
 
 
 def is_native_dashscope_host(hostname: str | None) -> bool:
@@ -450,11 +451,59 @@ def _reasoning_text(content: Any, additional_kwargs: dict[str, Any] | None = Non
 
 
 def _image_format_from_mime(mime_type: str) -> str:
-    return {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}.get(mime_type, "png")
+    return {
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/gif": "gif",
+        "image/svg+xml": "svg",
+    }.get(mime_type.strip().lower(), "png")
 
 
 def supports_image_gif(provider: str, model: str) -> bool:
     return provider.strip().lower() == "openai" and bool(re.match(r"^gpt-image-2\.6(?:-|$)", model.strip().lower()))
+
+
+GEMINI_IMAGE_ASPECT_RATIOS = frozenset({
+    "1:1",
+    "2:3",
+    "3:2",
+    "3:4",
+    "4:3",
+    "4:5",
+    "5:4",
+    "9:16",
+    "16:9",
+    "21:9",
+    "1:4",
+    "4:1",
+    "1:8",
+    "8:1",
+})
+
+
+def is_nano_banana_3_model(provider: str, model: str) -> bool:
+    """判断是否为 Google Nano Banana 3 图片模型（支持 512/8K、透明背景、高清放大、SVG 分层与 14 张参考图）。"""
+    return provider.strip().lower() == "gemini" and bool(
+        re.match(r"^(?:gemini-)?nano-banana-3(?:-|$)", model.strip().lower())
+    )
+
+
+def gemini_image_supported_sizes(model: str) -> tuple[str, ...]:
+    """返回各 Gemini 图片模型官方支持的 image_size 列表；空元组表示不支持传 image_size。"""
+    normalized = model.strip().lower()
+    if normalized.startswith("gemini-2.5-flash-image"):
+        return ()
+    if is_nano_banana_3_model("gemini", normalized):
+        return ("512", "1K", "2K", "4K", "8K")
+    if re.match(r"^(?:(?:gemini-)?nano-banana-2\.1|gemini-3\.1-flash(?:-lite)?-image)(?:-|$)", normalized):
+        return ("512", "1K", "2K", "4K")
+    return ("1K", "2K", "4K")
+
+
+def supports_gemini_512_image_size(provider: str, model: str) -> bool:
+    return provider.strip().lower() == "gemini" and "512" in gemini_image_supported_sizes(model)
 
 
 def _image_response_field(image: Any, name: str) -> Any:
@@ -492,8 +541,14 @@ async def _openai_image_result(response: Any, output_format: str = "png") -> Ima
     return ImageResult(data=image_response.content, format=_image_format_from_mime(mime_type))
 
 
-def _gemini_image_size(value: str) -> str:
-    return {"low": "1K", "medium": "2K", "high": "4K"}.get(value, value if value in {"1K", "2K", "4K"} else "2K")
+def _gemini_image_size(value: str, model: str = "") -> str | None:
+    allowed = gemini_image_supported_sizes(model)
+    if not allowed:
+        return None
+    normalized = value.strip()
+    upper = normalized.upper()
+    mapped = {"low": "1K", "medium": "2K", "high": "4K"}.get(normalized.lower(), upper)
+    return mapped if mapped in allowed else "2K"
 
 
 # GPT Image 2.x 接受自定义 WIDTHxHEIGHT（边长为 16 的倍数、最长边 ≤ 3840、
@@ -907,16 +962,31 @@ class ModelRouter:
         output_format: str = "png",
         frame_count: int = 9,
         frame_duration_ms: int = 200,
+        background: str | None = None,
+        image_task: str | None = None,
     ) -> ImageResult:
         provider = provider.strip().lower()
         if output_format == "gif" and not supports_image_gif(provider, model):
             raise ValueError("GIF output requires an OpenAI GPT Image 2.6 model")
+        if (background and background != "auto") or image_task:
+            if not is_nano_banana_3_model(provider, model):
+                raise ValueError("background and imageTask options require a Gemini Nano Banana 3 model")
         if provider == "qwen" and _is_native_qwen_image_url(base_url):
             return await self._generate_qwen_image(api_key, model, prompt, [], size, quality, base_url)
         if provider == "gemini" and _is_native_gemini_image_url(base_url):
-            return await self._generate_gemini_image(api_key, model, prompt, [], size, quality, base_url)
+            return await self._generate_gemini_image(
+                api_key, model, prompt, [], size, quality, base_url, background=background, image_task=image_task
+            )
         if provider == "grok" and _is_native_grok_image_url(base_url):
             return await self._generate_grok_image(api_key, model, prompt, [], size, quality, base_url)
+        if image_task:
+            raise ValueError("upscale and svg_layering tasks require the native Gemini API endpoint")
+
+        extra_body: dict[str, Any] = {}
+        if output_format == "gif":
+            extra_body.update(frame_count=frame_count, frame_duration_ms=frame_duration_ms)
+        if background in {"transparent", "opaque"}:
+            extra_body["background"] = background
 
         client = AsyncOpenAI(
             api_key=api_key.strip(),
@@ -932,7 +1002,7 @@ class ModelRouter:
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
                 # Installed SDK predates animation fields; extra_body also works for multipart edits.
-                **({"extra_body": {"frame_count": frame_count, "frame_duration_ms": frame_duration_ms}} if output_format == "gif" else {}),
+                **({"extra_body": extra_body} if extra_body else {}),
             )
         except APIStatusError as exc:
             raise ValueError(f"provider status {exc.status_code}: {exc.response.text.strip()[:220]}") from exc
@@ -953,16 +1023,31 @@ class ModelRouter:
         output_format: str = "png",
         frame_count: int = 9,
         frame_duration_ms: int = 200,
+        background: str | None = None,
+        image_task: str | None = None,
     ) -> ImageResult:
         provider = provider.strip().lower()
         if output_format == "gif" and not supports_image_gif(provider, model):
             raise ValueError("GIF output requires an OpenAI GPT Image 2.6 model")
+        if (background and background != "auto") or image_task:
+            if not is_nano_banana_3_model(provider, model):
+                raise ValueError("background and imageTask options require a Gemini Nano Banana 3 model")
         if provider == "qwen" and _is_native_qwen_image_url(base_url):
             return await self._generate_qwen_image(api_key, model, prompt, images, size, quality, base_url)
         if provider == "gemini" and _is_native_gemini_image_url(base_url):
-            return await self._generate_gemini_image(api_key, model, prompt, images, size, quality, base_url)
+            return await self._generate_gemini_image(
+                api_key, model, prompt, images, size, quality, base_url, background=background, image_task=image_task
+            )
         if provider == "grok" and _is_native_grok_image_url(base_url):
             return await self._generate_grok_image(api_key, model, prompt, images, size, quality, base_url)
+        if image_task:
+            raise ValueError("upscale and svg_layering tasks require the native Gemini API endpoint")
+
+        extra_body: dict[str, Any] = {}
+        if output_format == "gif":
+            extra_body.update(frame_count=frame_count, frame_duration_ms=frame_duration_ms)
+        if background in {"transparent", "opaque"}:
+            extra_body["background"] = background
 
         client = AsyncOpenAI(
             api_key=api_key.strip(),
@@ -983,7 +1068,7 @@ class ModelRouter:
                 size=_openai_image_size("auto" if output_format == "gif" else size, base_url, output_format, model),
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
-                **({"extra_body": {"frame_count": frame_count, "frame_duration_ms": frame_duration_ms}} if output_format == "gif" else {}),
+                **({"extra_body": extra_body} if extra_body else {}),
             )
         except APIStatusError as exc:
             raise ValueError(f"provider status {exc.status_code}: {exc.response.text.strip()[:220]}") from exc
@@ -1057,15 +1142,31 @@ class ModelRouter:
         aspect_ratio: str,
         image_size: str,
         base_url: str = "",
+        *,
+        background: str | None = None,
+        image_task: str | None = None,
     ) -> ImageResult:
-        input_parts = [types.Part.from_text(text=prompt.strip())]
+        cleaned_prompt = prompt.strip()
+        input_parts: list[Any] = []
+        if cleaned_prompt or not images:
+            input_parts.append(types.Part.from_text(text=cleaned_prompt or "Upscale this image"))
         input_parts.extend(
             types.Part.from_bytes(data=data, mime_type=mime_type)
             for _, data, mime_type in images
         )
-        image_config: dict[str, str] = {"image_size": _gemini_image_size(image_size)}
-        if ":" in aspect_ratio:
+        image_config: dict[str, Any] = {}
+        resolved_size = _gemini_image_size(image_size, model)
+        if resolved_size:
+            image_config["image_size"] = resolved_size
+        # UPSCALE 任务需省略 aspect_ratio 以保持原图比例；同时过滤 Gemini 不支持的比例（如 9:21）。
+        if image_task != "upscale" and aspect_ratio in GEMINI_IMAGE_ASPECT_RATIOS:
             image_config["aspect_ratio"] = aspect_ratio
+        if background in {"transparent", "opaque"}:
+            image_config["background"] = background.upper()
+        if image_task == "upscale":
+            image_config["task"] = "UPSCALE"
+        elif image_task == "svg_layering":
+            image_config["task"] = "SVG_LAYERING"
 
         client = genai.Client(
             api_key=api_key.strip(),
@@ -1077,23 +1178,54 @@ class ModelRouter:
                 "timeout": GENERATION_TIMEOUT_SECONDS * 1000,
             },
         )
+        config_kwargs: dict[str, Any] = {"response_modalities": ["TEXT", "IMAGE"]}
+        if image_config:
+            config_kwargs["image_config"] = types.ImageConfig(**image_config)
         try:
             response = await client.aio.models.generate_content(
                 model=model.strip(),
                 contents=input_parts,
-                config=types.GenerateContentConfig(
-                    response_modalities=["TEXT", "IMAGE"],
-                    image_config=types.ImageConfig(**image_config),
-                ),
+                config=types.GenerateContentConfig(**config_kwargs),
             )
         finally:
             await client.aio.aclose()
 
+        svg_bytes: bytes | None = None
+        first_raster: tuple[bytes, str] | None = None
+        text_chunks: list[str] = []
         for part in response.parts or []:
-            image = part.inline_data
+            image = getattr(part, "inline_data", None)
             if image and image.data:
                 data = base64.b64decode(image.data) if isinstance(image.data, str) else image.data
-                return ImageResult(data=data, format=_image_format_from_mime(str(image.mime_type or "image/png")))
+                mime_type = str(image.mime_type or "image/png").split(";", 1)[0].strip().lower()
+                if mime_type == "image/svg+xml":
+                    if svg_bytes is None:
+                        svg_bytes = data
+                elif first_raster is None:
+                    first_raster = (data, mime_type)
+            elif getattr(part, "text", None):
+                text_chunks.append(str(part.text))
+
+        if image_task == "svg_layering":
+            if svg_bytes is not None:
+                return ImageResult(
+                    data=svg_bytes,
+                    format="svg",
+                    preview_data=first_raster[0] if first_raster else None,
+                )
+            combined_text = "\n".join(text_chunks)
+            svg_match = re.search(r"<svg\b[^>]*>.*?</svg>", combined_text, re.DOTALL | re.IGNORECASE)
+            if svg_match:
+                return ImageResult(
+                    data=svg_match.group(0).encode("utf-8"),
+                    format="svg",
+                    preview_data=first_raster[0] if first_raster else None,
+                )
+
+        if first_raster is not None:
+            return ImageResult(data=first_raster[0], format=_image_format_from_mime(first_raster[1]))
+        if svg_bytes is not None:
+            return ImageResult(data=svg_bytes, format="svg")
         raise ValueError("empty image response")
 
     async def _generate_qwen_image(

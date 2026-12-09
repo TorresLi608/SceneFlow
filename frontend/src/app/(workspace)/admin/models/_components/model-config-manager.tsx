@@ -98,6 +98,47 @@ const videoQualityOptions: VideoCapabilities["qualities"] = [
   "2K",
   "4K",
 ];
+const IMAGE_CATALOG_MODELS: Record<string, string[]> = {
+  gemini: [
+    "gemini-nano-banana-3",
+    "gemini-nano-banana-2.1",
+    "gemini-3.1-flash-image",
+    "gemini-3.1-flash-lite-image",
+    "gemini-3-pro-image",
+    "gemini-2.5-flash-image",
+  ],
+  openai: [
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2",
+    "gpt-image-1",
+  ],
+  qwen: ["wan2.7-image-pro", "wan2.7-image"],
+  grok: ["grok-imagine-image-2.0"],
+};
+
+function isNanoBanana3Model(provider: string, model: string) {
+  return provider === "gemini" && /^(?:gemini-)?nano-banana-3(?:-|$)/i.test(model.trim());
+}
+
+/** 按官方能力返回图片模型默认的最多参考图数量。 */
+function defaultImageMaxReferences(provider: string, model: string) {
+  const normalized = model.trim().toLowerCase();
+  if (provider === "gemini") {
+    if (normalized.startsWith("gemini-2.5-flash-image")) {
+      return 3;
+    }
+    if (
+      /^(?:(?:gemini-)?nano-banana-(?:3|2\.1)|gemini-3\.1-flash(?:-lite)?-image|gemini-3-pro-image|nano-banana-pro)(?:-|$)/.test(
+        normalized
+      )
+    ) {
+      return 14;
+    }
+  }
+  return 4;
+}
+
 const videoAspectRatioOptions: VideoCapabilities["aspectRatios"] = [
   "21:9",
   "16:9",
@@ -1513,14 +1554,23 @@ export function ModelConfigManager() {
                 <ModelSeriesCombobox
                   id="adminConfigModel"
                   value={modelSeries}
-                  options={purpose === "video" ? Array.from(new Set([...videoCatalogModels, ...modelOptions])) : modelOptions}
+                  options={
+                    purpose === "video"
+                      ? Array.from(new Set([...videoCatalogModels, ...modelOptions]))
+                      : purpose === "image"
+                        ? Array.from(new Set([...(IMAGE_CATALOG_MODELS[provider] ?? []), ...modelOptions]))
+                        : modelOptions
+                  }
                   onChange={(value) => {
                     setModelSeries(value);
-                    if (purpose === "video")
+                    if (purpose === "video") {
                       setVideoCapabilities(
                         videoCatalog.find((item) => item.model === value)?.capabilities
                         ?? defaultVideoCapabilities(provider, value),
                       );
+                    } else if (purpose === "image" && !editingConfig) {
+                      setImageMaxReferenceImages(defaultImageMaxReferences(provider, value));
+                    }
                   }}
                   placeholder={t("settings.modelSeriesPlaceholder")}
                   selectLabel={t("admin.selectModelSeries")}
@@ -1555,9 +1605,12 @@ export function ModelConfigManager() {
                   label={t("admin.maxReferenceImages")}
                   value={imageMaxReferenceImages}
                   min={0}
-                  max={10}
+                  max={14}
                   onChange={setImageMaxReferenceImages}
                 />
+                {isNanoBanana3Model(provider, modelSeries) ? (
+                  <p className="text-xs text-muted-foreground">{t("admin.nanoBanana3Hint")}</p>
+                ) : null}
               </div>
             ) : null}
 
