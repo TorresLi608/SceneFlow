@@ -19,7 +19,7 @@ from PIL import Image
 from app.api.v1.images import generate_image
 from app.core import database
 from app.core.database import db, init_db
-from app.llms.router import GENERATION_TIMEOUT_SECONDS, ModelRouter, _grok_image_aspect, _grok_image_resolution, _is_native_qwen_image_url, _qwen_image_size, _qwen_image_url, image_base_url_for, supports_image_gif
+from app.llms.router import GENERATION_TIMEOUT_SECONDS, GPT_IMAGE_2_SIZES, ModelRouter, _grok_image_aspect, _grok_image_resolution, _is_native_qwen_image_url, _openai_image_size, _qwen_image_size, _qwen_image_url, image_base_url_for, supports_custom_image_size, supports_image_gif
 from app.models import User
 from app.utils.common import now
 
@@ -267,6 +267,11 @@ def test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts() -> None:
             ("gpt-image-1", "png", "auto", "auto"),
             ("gpt-image-1", "png", "1536x1024", "1536x1024"),
             ("gpt-image-1", "png", "2:3", "1024x1536"),
+            # GPT Image 2.x 按真实比例发送；旧模型沿用 3 档尺寸。
+            ("gpt-image-2.6-sunburst", "png", "16:9", "1536x864"),
+            ("gpt-image-2", "png", "21:9", "1536x656"),
+            ("gpt-image-2.6", "png", "3:4", "1152x1536"),
+            ("gpt-image-1", "png", "16:9", "1536x1024"),
         ):
             for base in ("https://api.openai.com/v1", "https://relay.example.test/v1"):
                 for editing in (False, True):
@@ -280,7 +285,8 @@ def test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts() -> None:
                         else:
                             fields = json.loads(request.content)
                         requests.append((request, fields))
-                        if "relay.example.test" in base and fields["size"] == "auto":
+                        # 模拟中转只对 GIF 拒绝 auto；静态图接受 auto。
+                        if "relay.example.test" in base and fields["size"] == "auto" and fields["output_format"] == "gif":
                             return httpx.Response(400, json={"error": {"message": "size must use the exact widthxheight format", "type": "new_api_error", "code": "invalid_request"}})
                         return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(data).decode()}]})
 
@@ -298,7 +304,8 @@ def test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts() -> None:
                     if editing:
                         assert any(name.startswith("image") for name in fields)
                     assert fields["model"] == model and fields["output_format"] == output_format
-                    expected_size = "1024x1024" if official_size == "auto" and "relay.example.test" in base else official_size
+                    relay_gif = output_format == "gif" and "relay.example.test" in base
+                    expected_size = "1024x1024" if official_size == "auto" and relay_gif else official_size
                     assert fields["size"] == expected_size
                     if output_format == "gif":
                         assert str(fields["frame_count"]) == "9" and str(fields["frame_duration_ms"]) == "200"
@@ -306,6 +313,25 @@ def test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts() -> None:
                         assert "frame_count" not in fields and "frame_duration_ms" not in fields
 
     asyncio.run(check())
+
+
+def test_gpt_image_2_sizes_follow_ratio_and_provider_limits() -> None:
+    for ratio, size in GPT_IMAGE_2_SIZES.items():
+        width, height = (int(part) for part in size.split("x"))
+        expected_w, expected_h = (int(part) for part in ratio.split(":"))
+        # 官方约束：16 的倍数、最长边 ≤ 3840、总像素 655,360–8,294,400、长宽比 ≤ 3:1。
+        assert width % 16 == 0 and height % 16 == 0
+        assert max(width, height) <= 3840
+        assert 655_360 <= width * height <= 8_294_400
+        assert max(width, height) / min(width, height) <= 3
+        # 对齐 16 后与目标比例的偏差小于 1%。
+        assert abs(width / height - expected_w / expected_h) / (expected_w / expected_h) < 0.01
+    assert supports_custom_image_size("gpt-image-2") and supports_custom_image_size("gpt-image-2.6-flare")
+    assert not supports_custom_image_size("gpt-image-1") and not supports_custom_image_size("gpt-image-20")
+    assert _openai_image_size("16:9", model="gpt-image-2.6") == "1536x864"
+    assert _openai_image_size("16:9", model="gpt-image-1") == "1536x1024"
+    assert _openai_image_size("auto", model="gpt-image-2.6") == "auto"
+    assert _openai_image_size("2048x1152", model="gpt-image-2.6") == "2048x1152"
 
 
 def test_gif_api_validates_model_and_animation_before_calling_provider() -> None:
@@ -520,6 +546,7 @@ if __name__ == "__main__":
     test_openai_compatible_image_downloads_url_response()
     test_openai_compatible_image_accepts_data_url_response()
     test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts()
+    test_gpt_image_2_sizes_follow_ratio_and_provider_limits()
     test_gif_api_validates_model_and_animation_before_calling_provider()
     test_gif_url_and_data_url_responses_keep_the_format()
     test_qwen_image_uses_async_task_with_reference_images()

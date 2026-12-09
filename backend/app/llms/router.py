@@ -496,7 +496,30 @@ def _gemini_image_size(value: str) -> str:
     return {"low": "1K", "medium": "2K", "high": "4K"}.get(value, value if value in {"1K", "2K", "4K"} else "2K")
 
 
-def _openai_image_size(value: str, base_url: str = "") -> str:
+# GPT Image 2.x 接受自定义 WIDTHxHEIGHT（边长为 16 的倍数、最长边 ≤ 3840、
+# 总像素 655,360–8,294,400、长宽比 ≤ 3:1）。这里按真实比例给出尺寸，
+# 长边沿用旧映射的 1536，使像素量与旧版 3 档尺寸同级，不额外增加费用和耗时。
+GPT_IMAGE_2_SIZES = {
+    "1:1": "1024x1024",
+    "2:3": "1024x1536",
+    "3:2": "1536x1024",
+    "3:4": "1152x1536",
+    "4:3": "1536x1152",
+    "16:9": "1536x864",
+    "9:16": "864x1536",
+    "21:9": "1536x656",
+    "9:21": "656x1536",
+}
+
+
+def supports_custom_image_size(model: str) -> bool:
+    """GPT Image 2 系列（含 2.5/2.6 的各别名）支持任意合法 WIDTHxHEIGHT；旧模型只认固定 3 档。"""
+    return bool(re.match(r"^gpt-image-2(?:[.-]|$)", model.strip().lower()))
+
+
+def _openai_image_size(value: str, base_url: str = "", output_format: str = "png", model: str = "") -> str:
+    if supports_custom_image_size(model) and value in GPT_IMAGE_2_SIZES:
+        return GPT_IMAGE_2_SIZES[value]
     size = {
         "1:1": "1024x1024",
         "2:3": "1024x1536",
@@ -508,8 +531,8 @@ def _openai_image_size(value: str, base_url: str = "") -> str:
         "21:9": "1536x1024",
         "9:21": "1024x1536",
     }.get(value, value)
-    # New API relays can require numeric dimensions even though OpenAI accepts auto.
-    if size == "auto" and urlparse(image_base_url_for("openai", base_url)).hostname != "api.openai.com":
+    # 仅 GIF 在 New API 中转上被拒绝 size=auto；静态图保留 auto，避免编辑时被强制成正方形。
+    if output_format == "gif" and size == "auto" and urlparse(image_base_url_for("openai", base_url)).hostname != "api.openai.com":
         return "1024x1024"
     return size
 
@@ -905,7 +928,7 @@ class ModelRouter:
             response = await client.images.generate(
                 model=model.strip(),
                 prompt=prompt.strip(),
-                size=_openai_image_size("auto" if output_format == "gif" else size, base_url),
+                size=_openai_image_size("auto" if output_format == "gif" else size, base_url, output_format, model),
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
                 # Installed SDK predates animation fields; extra_body also works for multipart edits.
@@ -957,7 +980,7 @@ class ModelRouter:
                 model=model.strip(),
                 image=files,
                 prompt=prompt.strip(),
-                size=_openai_image_size("auto" if output_format == "gif" else size, base_url),
+                size=_openai_image_size("auto" if output_format == "gif" else size, base_url, output_format, model),
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
                 **({"extra_body": {"frame_count": frame_count, "frame_duration_ms": frame_duration_ms}} if output_format == "gif" else {}),

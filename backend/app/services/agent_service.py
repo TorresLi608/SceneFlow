@@ -16,7 +16,7 @@ from langchain_core.tools import StructuredTool, ToolException
 from app.core.database import db
 from app.models import User
 from app.llms.registry import models
-from app.llms.router import _content_text, _lc_messages, _openai_image_size, _reasoning_text
+from app.llms.router import _content_text, _lc_messages, _reasoning_text
 from app.services.artifact_service import save_document_artifact, save_image_artifact, tool_result
 from app.services.chat_agent_middleware import CHAT_RECURSION_LIMIT, ChatToolBudget
 from app.services.crawl_service import crawl_web_page, extract_crawl_step_summary
@@ -109,7 +109,8 @@ def create_chat_tools(session_id: str, image_config: dict[str, Any] | None, user
                 with db() as session:
                     require_model_balance(session, user_id, image_config)
             provider = image_config["provider"]
-            size = aspect_ratio if provider in {"gemini", "qwen", "grok"} else _openai_image_size(aspect_ratio)
+            # 比例原样传给 router，由它按模型映射像素尺寸（GPT Image 2.x 按真实比例）。
+            size = aspect_ratio
             quality = "2K" if provider == "gemini" else "medium"
             result = await models.generate_image(
                 image_config["apiKey"],

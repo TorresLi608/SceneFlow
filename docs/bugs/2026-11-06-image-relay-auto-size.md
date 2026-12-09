@@ -1,9 +1,9 @@
 # BUG-20261106-image-relay-auto-size：图片中转拒绝自动尺寸
 
 - 首次记录：2026-11-06
-- 最近更新：2026-11-06
-- 状态：本地复现与修复验证通过；真实中转待重试
-- 检索词：图片生成、GIF、GPT Image 2.6、New API、new_api_error、invalid_request、size must use the exact widthxheight format、size=auto、1024x1024
+- 最近更新：2026-12-09
+- 状态：2026-12-09 收窄为仅 GIF 兜底；本地回归通过，真实中转待重试
+- 检索词：图片生成、GIF、GPT Image 2.6、New API、new_api_error、invalid_request、size must use the exact widthxheight format、size=auto、1024x1024、编辑图片、自动比例、比例变成正方形
 
 ## 现象与复现
 
@@ -38,3 +38,8 @@
 ## 历史与关联
 
 - 2026-11-06：在 GPT Image 2.6/GIF 功能交付后的同一会话收到首次真实中转限制反馈，建立本问题记录；与图片历史缩略图加载问题根因不同。
+- 2026-12-09：回归。用户用 GPT Image 2.6 编辑图片（PNG、自动比例，提示词要求不改比例），结果比例与原图不一致。代码确认：2026-11-06 的兜底把中转上的静态图 `auto` 也改成 `1024x1024`，编辑非方形原图时必然变正方形。当时记录的是“用户未明确本次输出格式”，用户现确认中转拒绝 `auto` 只发生在 GIF，常规生图没有该问题。
+  - 修复：`_openai_image_size` 增加 `output_format` 参数，`1024x1024` 兜底仅用于中转 GIF；静态图在官方和中转上都保留 `size=auto`，显式比例映射不变。`agent_service` 不传地址的旧调用行为不变。
+  - 验证：`cd backend`，临时 `SCENEFLOW_PRIVATE_GENERATED_DIR`，`sh scripts/run_tests.sh test_images test_generation_records test_storyboard_api test_project_cover test_media_service test_config_service test_agent_service`：7/7 通过；`git diff --check` 通过。模拟中转改为只对 GIF 拒绝 `auto`。
+  - 剩余限制：未调用真实中转；若某中转对静态图也拒绝 `auto` 会重新出现 400。官方 `auto` 由模型自选尺寸，不保证与参考图比例一致；显式比例仍只有 3 档像素尺寸（如 16:9 发 1536x1024）。按参考图宽高计算自定义尺寸尚未实现。
+- 2026-12-09（关联改进）：上条“显式比例只有 3 档”的限制已处理。GPT Image 2.x 显式比例改为按真实比例发送自定义尺寸（长边 1536，如 `16:9` → `1536x864`、`21:9` → `1536x656`），旧模型保留 3 档；`images.py` 与聊天图片工具改为把比例词汇原样交给 router 映射。验证：同一临时目录下 `sh scripts/run_tests.sh test_images test_generation_records test_storyboard_api test_project_cover test_media_service test_config_service test_agent_service test_chat_final_answer`：8/8 通过，新增尺寸约束断言与真实 SDK 请求组合。仍未调用真实中转；只接受固定 3 档尺寸的中转会拒绝新尺寸。

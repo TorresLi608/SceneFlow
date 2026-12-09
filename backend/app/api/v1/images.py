@@ -22,17 +22,7 @@ from app.services.usage_service import record_usage, require_model_balance
 router = APIRouter(prefix="/api/images", tags=["images"])
 
 QUALITY = {"1K": "low", "2K": "medium", "4K": "high"}
-RATIO = {
-    "1:1": "1024x1024",
-    "2:3": "1024x1536",
-    "3:2": "1536x1024",
-    "3:4": "1024x1536",
-    "4:3": "1536x1024",
-    "16:9": "1536x1024",
-    "9:16": "1024x1536",
-    "21:9": "1536x1024",
-    "9:21": "1024x1536",
-}
+RATIOS = {"auto", "1:1", "2:3", "3:2", "3:4", "4:3", "16:9", "9:16", "21:9", "9:21"}
 
 
 def parse_reference(value: dict[str, Any], index: int) -> tuple[str, bytes, str]:
@@ -138,9 +128,9 @@ async def generate_image(payload: dict[str, Any], user_id: int = Depends(current
     if output_format == "gif":
         ratio = "auto"
     resolution = str(payload.get("resolution") or "2K")
-    # These providers take the ratio/resolution vocabulary directly; the router maps it per
-    # provider (xAI's `aspect_ratio`/`resolution`, Gemini's image config, Wan's pixel sizes).
-    size = ratio if config["provider"] in {"gemini", "qwen", "grok"} else RATIO.get(ratio, "auto")
+    # 比例词汇原样交给 router，由它按供应商和模型映射：xAI 的 aspect_ratio、Gemini 的 image config、
+    # Wan 的像素尺寸，以及 OpenAI（GPT Image 2.x 按真实比例，旧模型沿用 3 档尺寸）。
+    size = ratio if config["provider"] in {"gemini", "qwen", "grok"} or ratio in RATIOS else "auto"
     quality = resolution if config["provider"] in {"gemini", "qwen", "grok"} else QUALITY.get(resolution, "medium")
     started_at = time.monotonic()
     try:
