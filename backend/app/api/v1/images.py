@@ -11,10 +11,11 @@ from app.api.deps import current_user_id
 from app.llms.registry import models
 from app.llms.router import supports_image_gif
 from app.schemas.serializers import generation_record_json
-from app.services.artifact_service import decode_image_data_url
+from app.services.artifact_service import MAX_UPLOAD_IMAGE_BYTES, decode_image_data_url
 from app.services.config_service import active_model_config, official_model_config_any, user_model_config_any
 from app.services.generation_record_service import delete_generation_record, list_image_history_page, save_generation_record
 from app.services.image_thumbnail_service import create_image_thumbnail
+from app.services.media_service import MAX_COMPRESSIBLE_IMAGE_BYTES, compress_image_preserving_clarity
 from app.services.system_setting_service import retention_days
 from app.services.usage_service import record_usage, require_model_balance
 
@@ -27,7 +28,17 @@ RATIOS = {"auto", "1:1", "2:3", "3:2", "3:4", "4:3", "16:9", "9:16", "21:9", "9:
 
 def parse_reference(value: dict[str, Any], index: int) -> tuple[str, bytes, str]:
     try:
-        data, mime_type, ext = decode_image_data_url(str(value.get("data", "")))
+        data, mime_type, ext = decode_image_data_url(
+            str(value.get("data", "")),
+            maximum=MAX_COMPRESSIBLE_IMAGE_BYTES,
+        )
+        # 前端已优先完成压缩；若直调接口传入超过 10MB 的图片，后端同样按保清晰度策略兜底压缩。
+        if len(data) > MAX_UPLOAD_IMAGE_BYTES:
+            data, mime_type, ext = compress_image_preserving_clarity(
+                data,
+                mime_type,
+                limit=MAX_UPLOAD_IMAGE_BYTES,
+            )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     name = str(value.get("name") or f"reference-{index}.{ext}")[:120]
@@ -135,7 +146,9 @@ async def generate_image(payload: dict[str, Any], user_id: int = Depends(current
     started_at = time.monotonic()
     try:
         if references:
-            images = [parse_reference(item, index + 1) for index, item in enumerate(references)]
+            images = await asyncio.to_thread(
+                lambda: [parse_reference(item, index + 1) for index, item in enumerate(references)]
+            )
             result = await models.edit_image(config["apiKey"], config["model"], prompt, images, size, quality, config.get("baseUrl", ""), config["provider"], **animation)
         else:
             result = await models.generate_image(config["apiKey"], config["model"], prompt, size, quality, config.get("baseUrl", ""), config["provider"], **animation)

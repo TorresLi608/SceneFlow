@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import re
 from typing import Any
 
 from fastapi import HTTPException
@@ -12,14 +15,19 @@ from app.graph.graphs.context_graph import build_context_messages
 from app.llms.router import pick_model
 from app.models import ChatMessage, ChatSession, ModelConfig, UserOfficialConfigDefault
 from app.schemas.serializers import chat_message_json, chat_session_json
+from app.services.artifact_service import MAX_UPLOAD_IMAGE_BYTES
 from app.services.config_service import normalize_base_url, normalize_model, normalize_provider, validate_config_fields
+from app.services.media_service import MAX_COMPRESSIBLE_IMAGE_BYTES, compress_image_preserving_clarity
 from app.services.usage_service import require_model_balance
 from app.utils.attachment_parser import attachment_text_part
 from app.utils.common import new_id, now
 
 CHAT_PURPOSES = ("script", "general")
 MAX_CHAT_ATTACHMENTS = 5
-MAX_CHAT_ATTACHMENT_CHARS = 8_000_000
+# 非图片附件维持原有 8M 字符上限；图片附件支持单张 10MB（base64 约 14M 字符），总上限覆盖最多 5 张图片。
+MAX_CHAT_TEXT_ATTACHMENT_CHARS = 8_000_000
+MAX_CHAT_ATTACHMENT_CHARS = 72_000_000
+_CHAT_IMAGE_DATA_URL_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 
 
 def _row_chat_config(config: ModelConfig | None, config_id: int | None = None, official_config_id: int | None = None) -> dict[str, Any]:
@@ -159,6 +167,34 @@ def list_chat_messages(session: Session, session_id: str, user_id: int) -> list[
     return [chat_message_json(message) for message in messages]
 
 
+def _normalize_chat_image_data_url(image: str) -> str:
+    """校验对话图片附件 data URL；超过 10MB 时兜底高清压缩到 10MB 以内。"""
+    stripped = image.strip()
+    if not stripped.startswith("data:image/"):
+        raise HTTPException(400, "image attachments must be data URLs")
+    match = _CHAT_IMAGE_DATA_URL_RE.match(stripped)
+    if not match:
+        raise HTTPException(400, "image attachments must be base64 data URLs")
+    mime_type, encoded = match.groups()
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(400, "invalid base64 image data") from exc
+    if not raw or len(raw) > MAX_COMPRESSIBLE_IMAGE_BYTES:
+        raise HTTPException(400, "attachments are too large")
+    if len(raw) <= MAX_UPLOAD_IMAGE_BYTES:
+        return stripped
+    try:
+        compressed, next_mime, _ = compress_image_preserving_clarity(
+            raw,
+            mime_type,
+            limit=MAX_UPLOAD_IMAGE_BYTES,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return f"data:{next_mime};base64,{base64.b64encode(compressed).decode('ascii')}"
+
+
 def normalize_chat_attachments(value: Any) -> list[dict[str, Any]]:
     if value is None:
         return []
@@ -168,6 +204,7 @@ def normalize_chat_attachments(value: Any) -> list[dict[str, Any]]:
         raise HTTPException(400, f"最多只能上传 {MAX_CHAT_ATTACHMENTS} 个附件")
 
     total_chars = 0
+    text_chars = 0
     attachments: list[dict[str, Any]] = []
     for item in value:
         if not isinstance(item, dict):
@@ -179,21 +216,21 @@ def normalize_chat_attachments(value: Any) -> list[dict[str, Any]]:
             part_type = str(part.get("type", "")).strip()
             if part_type == "text":
                 text = str(part.get("text", ""))
+                text_chars += len(text)
                 total_chars += len(text)
                 content.append({"type": "text", "text": text})
             elif part_type == "image":
-                image = str(part.get("image", ""))
-                if not image.startswith("data:image/"):
-                    raise HTTPException(400, "image attachments must be data URLs")
+                image = _normalize_chat_image_data_url(str(part.get("image", "")))
                 total_chars += len(image)
                 content.append({"type": "image", "image": image, "filename": str(part.get("filename") or item.get("name") or "image")[:160]})
             elif part_type == "file":
                 data = str(part.get("data", ""))
                 mime_type = str(part.get("mimeType", "application/octet-stream"))[:120]
+                text_chars += len(data)
                 total_chars += len(data)
                 filename = str(part.get("filename") or item.get("name") or "file")[:160]
                 content.append({"type": "text", "text": attachment_text_part(data, mime_type, filename)})
-            if total_chars > MAX_CHAT_ATTACHMENT_CHARS:
+            if text_chars > MAX_CHAT_TEXT_ATTACHMENT_CHARS or total_chars > MAX_CHAT_ATTACHMENT_CHARS:
                 raise HTTPException(400, "attachments are too large")
         if content:
             attachments.append(

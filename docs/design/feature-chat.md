@@ -86,7 +86,7 @@ Replacing this with a `scrollIntoView` on every message regresses all of it.
 
 ## Attachments
 
-The composer accepts any file, capped at `MAX_ATTACHMENT_BYTES` (5 MB) each:
+The composer accepts any file. Non-image files are capped at `MAX_ATTACHMENT_BYTES` (5 MB) each; image files up to 10 MB pass through untouched, and images over 10 MB are automatically compressed client-side (with a server-side fallback up to 50 MB raw in `chat_service.py`) under 10 MB while prioritizing original resolution, high quality, and alpha preservation:
 
 | Kind | Handling |
 |---|---|

@@ -18,6 +18,7 @@ import { ArrowUp, Plus, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useI18n } from "@/lib/i18n";
+import { MAX_IMAGE_BYTES, compressImageFile } from "@/lib/image-file";
 import { cn } from "@/lib/utils";
 import type { ChatAttachment, ChatAttachmentPart, ChatMessage } from "@/types/chat";
 
@@ -129,18 +130,41 @@ function readFileText(file: File, errorMessage: string) {
 }
 
 class ChatAttachmentAdapter implements AttachmentAdapter {
-  constructor(private readonly messages: { tooLarge: string; readFailed: string }) {}
+  constructor(
+    private readonly messages: {
+      tooLarge: string;
+      imageCompressFailed: string;
+      readFailed: string;
+    }
+  ) {}
 
   accept = "*";
 
   async add(state: { file: File }): Promise<PendingAttachment> {
-    assertAttachmentSize(state.file, this.messages.tooLarge);
+    let file = state.file;
+    if (file.type.startsWith("image/")) {
+      // 图片附件允许上传 10MB 以上文件，超过 10MB 时在前端自动高清压缩到 10MB 以内。
+      const prepared = await compressImageFile(file, {
+        maxBytes: MAX_IMAGE_BYTES,
+        acceptAnyImage: true,
+      });
+      if (!prepared.ok) {
+        throw new Error(
+          prepared.reason === "unreadable"
+            ? this.messages.readFailed
+            : this.messages.imageCompressFailed
+        );
+      }
+      file = prepared.file;
+    } else {
+      assertAttachmentSize(file, this.messages.tooLarge);
+    }
     return {
       id: attachmentId(),
-      type: attachmentType(state.file),
-      name: state.file.name,
-      contentType: state.file.type || "application/octet-stream",
-      file: state.file,
+      type: attachmentType(file),
+      name: file.name,
+      contentType: file.type || "application/octet-stream",
+      file,
       status: { type: "requires-action", reason: "composer-send" },
     };
   }
@@ -308,7 +332,12 @@ export function AssistantComposer({
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const attachmentAdapter = useMemo<AttachmentAdapter>(
-    () => new ChatAttachmentAdapter({ tooLarge: t("chat.attachmentTooLarge"), readFailed: t("chat.readAttachmentFailed") }),
+    () =>
+      new ChatAttachmentAdapter({
+        tooLarge: t("chat.attachmentTooLarge"),
+        imageCompressFailed: t("chat.imageCompressFailed"),
+        readFailed: t("chat.readAttachmentFailed"),
+      }),
     [t]
   );
   const assistantMessages = useMemo(

@@ -23,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.core.config import CJK_FONT_PATH
 from app.services.artifact_service import CJK_FONT_CANDIDATES
@@ -33,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 # What a provider will accept in one reference image, and the ceiling the plan calls for.
 MAX_SHEET_BYTES = 10 * 1024 * 1024
+# 允许后端兜底自动压缩的原始图片体积上限，防止异常超大载荷耗尽内存。
+MAX_COMPRESSIBLE_IMAGE_BYTES = 50 * 1024 * 1024
 # Wide enough that a face on a tiled sheet is still legible, small enough that a 20-cell
 # sheet stays a few megabytes.
 DEFAULT_CELL_WIDTH = 1080
@@ -193,6 +195,125 @@ def compress_under(data: bytes, *, limit: int = MAX_SHEET_BYTES, image: Image.Im
         encoded = _encode(working, quality=MIN_JPEG_QUALITY)
     logger.warning("could not compress image under %d bytes; returning %d bytes", limit, len(encoded))
     return encoded
+
+
+def _encode_clarity(image: Image.Image, mime_type: str, quality: int) -> bytes:
+    """按高清晰度参数编码图片：JPEG 使用 4:4:4 色度采样保文字锐度，WebP 保留透明通道。"""
+    buffer = BytesIO()
+    if mime_type == "image/webp":
+        target = image.convert("RGBA") if image.mode in {"RGBA", "LA", "P"} else image.convert("RGB")
+        target.save(buffer, format="WEBP", quality=quality, method=4)
+        return buffer.getvalue()
+    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        canvas = Image.new("RGB", rgba.size, SHEET_BACKGROUND)
+        canvas.paste(rgba, mask=rgba.getchannel("A"))
+        rgb = canvas
+    else:
+        rgb = image.convert("RGB")
+    # 不开启 optimize=True，避免 Pillow 在高熵图片 + 4:4:4 采样下触发 libjpeg MAXBLOCK 溢出。
+    rgb.save(buffer, format="JPEG", quality=quality, subsampling=0)
+    return buffer.getvalue()
+
+
+def _has_real_transparency(image: Image.Image) -> bool:
+    if image.mode in {"RGBA", "LA"} or (image.mode == "P" and "transparency" in image.info):
+        alpha_min, _ = image.convert("RGBA").getchannel("A").getextrema()
+        return alpha_min < 255
+    return False
+
+
+def compress_image_preserving_clarity(
+    data: bytes,
+    mime_type: str,
+    *,
+    limit: int = MAX_SHEET_BYTES,
+) -> tuple[bytes, str, str]:
+    """将超过 `limit` 的上传图片高清压缩至上限以内，未超限时原样返回。
+
+    策略与前端一致：优先保留原分辨率并在 [82, 95] 区间二分寻找最高可用质量；
+    仅当原分辨率 82 质量仍超限时才使用 LANCZOS 温和缩放并继续维持高画质。
+    """
+    normalized = mime_type.strip().lower()
+    if normalized == "image/jpg":
+        normalized = "image/jpeg"
+    ext = "jpg" if normalized == "image/jpeg" else normalized.removeprefix("image/") or "png"
+    if len(data) <= limit:
+        return data, normalized, ext
+
+    try:
+        opened = Image.open(BytesIO(data))
+        source = ImageOps.exif_transpose(opened)
+        source.load()
+    except Exception as exc:
+        raise ValueError("invalid image data") from exc
+
+    has_alpha = _has_real_transparency(source)
+    preferred_mimes = ("image/webp", "image/jpeg") if (has_alpha or normalized == "image/webp") else ("image/jpeg",)
+
+    def search_quality(img: Image.Image, target_mime: str, max_q: int, min_q: int, steps: int) -> tuple[bytes | None, int]:
+        top = _encode_clarity(img, target_mime, max_q)
+        if len(top) <= limit:
+            return top, len(top)
+        floor = _encode_clarity(img, target_mime, min_q)
+        if len(floor) > limit:
+            return None, len(floor)
+        low, high, best = min_q, max_q, floor
+        for _ in range(steps):
+            mid = (low + high) // 2
+            if mid <= low or mid >= high:
+                break
+            candidate = _encode_clarity(img, target_mime, mid)
+            if len(candidate) <= limit:
+                best = candidate
+                low = mid
+            else:
+                high = mid
+        return best, len(best)
+
+    for target_mime in preferred_mimes:
+        target_ext = "jpg" if target_mime == "image/jpeg" else "webp"
+        hit, last_size = search_quality(source, target_mime, 95, 82, 4)
+        if hit is not None:
+            return hit, target_mime, target_ext
+
+        working = source
+        for _ in range(6):
+            scale = min(0.9, max(0.45, math.sqrt((limit * 0.92) / max(1, last_size))))
+            min_w = min(working.width, 320)
+            min_h = min(working.height, 320)
+            next_w = max(min_w, round(working.width * scale))
+            next_h = max(min_h, round(working.height * scale))
+            if next_w == working.width and working.width > min_w:
+                next_w -= 1
+            if next_h == working.height and working.height > min_h:
+                next_h -= 1
+            if next_w == working.width and next_h == working.height:
+                break
+            working = source.resize((next_w, next_h), Image.LANCZOS)
+            hit, last_size = search_quality(working, target_mime, 94, 82, 3)
+            if hit is not None:
+                return hit, target_mime, target_ext
+
+        for quality in (74, 66, 58):
+            candidate = _encode_clarity(working, target_mime, quality)
+            if len(candidate) <= limit:
+                return candidate, target_mime, target_ext
+
+        for _ in range(4):
+            min_w = min(working.width, 320)
+            min_h = min(working.height, 320)
+            next_w = max(min_w, round(working.width * 0.75))
+            next_h = max(min_h, round(working.height * 0.75))
+            if next_w == working.width and next_h == working.height:
+                break
+            working = source.resize((next_w, next_h), Image.LANCZOS)
+            for quality in (66, 58):
+                candidate = _encode_clarity(working, target_mime, quality)
+                if len(candidate) <= limit:
+                    return candidate, target_mime, target_ext
+
+    raise ValueError(f"image could not be compressed under {limit // (1024 * 1024)}MB")
 
 
 # Fixed output format for concatenation. Sources come from local voice-audition providers at

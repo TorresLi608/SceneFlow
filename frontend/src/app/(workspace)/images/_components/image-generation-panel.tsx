@@ -48,6 +48,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { artifactBffUrl } from "@/lib/artifact-url";
+import { readImageFile } from "@/lib/image-file";
 import { configName, generationModelLabel } from "@/lib/config-format";
 import { resolveRequestError } from "@/lib/http/errors";
 import { useI18n } from "@/lib/i18n";
@@ -98,15 +99,6 @@ function isImageConfig(config: UserConfig) {
   );
 }
 
-function readFileAsDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
 function imageExtension(blob: Blob, url: string) {
   const fromType = blob.type.split("/")[1]?.split(";")[0];
   if (fromType) {
@@ -144,6 +136,7 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
   const [promptLanguage, setPromptLanguage] = useState<"auto" | "zh" | "en">("auto");
   const [prompt, setPrompt] = useState("");
   const [references, setReferences] = useState<ImageReferenceInput[]>([]);
+  const [isPreparingReferences, setIsPreparingReferences] = useState(false);
   const [imageUrl, setImageUrl] = useState("");
   // Which provider/model produced the image on screen: the last response, or the history
   // row the user reopened. Shown in the lightbox sidebar next to the other specs.
@@ -300,19 +293,36 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
   }, [active, generateMutation.isPending, generateMutation.submittedAt]);
 
   const addReferences = async (files: FileList | null) => {
-    if (!files) {
+    if (!files || isPreparingReferences) {
       return;
     }
     setErrorMessage(null);
-    const next = [...references];
-    for (const file of Array.from(files).slice(0, Math.max(0, maxReferenceImages - next.length))) {
-      if (!file.type.startsWith("image/") || file.size > 10 * 1024 * 1024) {
-        setErrorMessage(t("images.referenceLimit"));
-        continue;
-      }
-      next.push({ name: file.name, data: await readFileAsDataUrl(file) });
+    const remaining = Math.max(0, maxReferenceImages - references.length);
+    const selected = Array.from(files).slice(0, remaining);
+    if (selected.length === 0) {
+      return;
     }
-    setReferences(next);
+    setIsPreparingReferences(true);
+    try {
+      const added: ImageReferenceInput[] = [];
+      for (const file of selected) {
+        const result = await readImageFile(file);
+        if (!result.ok) {
+          setErrorMessage(
+            result.reason === "unsupported"
+              ? t("images.referenceLimit")
+              : t("images.referenceCompressFailed")
+          );
+          continue;
+        }
+        added.push({ name: result.name, data: result.dataUrl });
+      }
+      if (added.length > 0) {
+        setReferences((current) => [...current, ...added].slice(0, maxReferenceImages));
+      }
+    } finally {
+      setIsPreparingReferences(false);
+    }
   };
 
   const selectModel = (value: string | null) => {
@@ -641,10 +651,10 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
                   size="sm"
                   className="h-8 gap-1.5 text-xs font-medium cursor-pointer shadow-2xs"
                   onClick={() => fileInputRef.current?.click()}
-                  disabled={references.length >= maxReferenceImages}
+                  disabled={references.length >= maxReferenceImages || isPreparingReferences}
                 >
                   <Upload className="size-3.5" />
-                  {t("images.uploadReference")}
+                  {isPreparingReferences ? t("images.compressingReferences") : t("images.uploadReference")}
                 </Button>
                 <Button
                   type="button"
