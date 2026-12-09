@@ -55,12 +55,21 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { UserConfig } from "@/types/auth";
 import type { GenerationHistoryItem, ImageHistoryPageResponse } from "@/types/generation-history";
-import type { GenerateImageInput, ImageReferenceInput } from "@/types/image-generation";
+import type {
+  GenerateImageInput,
+  ImageBackgroundMode,
+  ImageReferenceInput,
+  ImageResolution,
+  ImageTaskMode,
+} from "@/types/image-generation";
 
 import { ImageHistoryThumbnail } from "./image-history-thumbnail";
 import { ImageResultPreview } from "./image-result-preview";
 
-const resolutions: GenerateImageInput["resolution"][] = ["1K", "2K", "4K"];
+const standardResolutions: ImageResolution[] = ["1K", "2K", "4K"];
+const gemini512Resolutions: ImageResolution[] = ["512", "1K", "2K", "4K"];
+const nanoBanana3Resolutions: ImageResolution[] = ["512", "1K", "2K", "4K", "8K"];
+const allResolutions: ImageResolution[] = nanoBanana3Resolutions;
 const ratios: GenerateImageInput["ratio"][] = [
   "auto",
   "1:1",
@@ -100,9 +109,11 @@ function isImageConfig(config: UserConfig) {
 }
 
 function imageExtension(blob: Blob, url: string) {
-  const fromType = blob.type.split("/")[1]?.split(";")[0];
+  const fromType = blob.type.split("/")[1]?.split(";")[0]?.toLowerCase();
   if (fromType) {
-    return fromType === "jpeg" ? "jpg" : fromType;
+    if (fromType === "jpeg") return "jpg";
+    if (fromType === "svg+xml") return "svg";
+    return fromType;
   }
   try {
     return new URL(url, window.location.href).pathname.split(".").pop() || "png";
@@ -133,6 +144,8 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
   const [outputFormat, setOutputFormat] = useState<"png" | "gif">("png");
   const [frameCount, setFrameCount] = useState(9);
   const [frameDurationMs, setFrameDurationMs] = useState(200);
+  const [background, setBackground] = useState<ImageBackgroundMode>("auto");
+  const [imageTask, setImageTask] = useState<ImageTaskMode>("generate");
   const [promptLanguage, setPromptLanguage] = useState<"auto" | "zh" | "en">("auto");
   const [prompt, setPrompt] = useState("");
   const [references, setReferences] = useState<ImageReferenceInput[]>([]);
@@ -192,9 +205,35 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
     (config) => configSelectValue(config) === effectiveConfigId
   );
   const maxReferenceImages = selectedConfig?.imageMaxReferenceImages ?? 4;
+  const isGemini = selectedConfig?.provider === "gemini";
+  const selectedModelLower = (selectedConfig?.modelSeries ?? "").trim().toLowerCase();
   const supportsGif = selectedConfig?.provider === "openai"
-    && /^gpt-image-2\.6(?:-|$)/i.test(selectedConfig.modelSeries.trim());
+    && /^gpt-image-2\.6(?:-|$)/.test(selectedModelLower);
+  const isNanoBanana3 = isGemini
+    && /^(?:gemini-)?nano-banana-3(?:-|$)/.test(selectedModelLower);
+  const isGemini25FlashImage = isGemini && selectedModelLower.startsWith("gemini-2.5-flash-image");
+  const supportsGemini512 = isNanoBanana3 || (
+    isGemini
+    && /^(?:(?:gemini-)?nano-banana-2\.1|gemini-3\.1-flash(?:-lite)?-image)(?:-|$)/.test(selectedModelLower)
+  );
+  const availableResolutions = isNanoBanana3
+    ? nanoBanana3Resolutions
+    : supportsGemini512
+      ? gemini512Resolutions
+      : standardResolutions;
+  const effectiveResolution: ImageResolution = availableResolutions.includes(resolution) ? resolution : "2K";
+  const availableRatios = isGemini ? ratios.filter((item) => item !== "9:21") : ratios;
+  const effectiveTask: ImageTaskMode = isNanoBanana3 ? imageTask : "generate";
+  const effectiveBackground: ImageBackgroundMode = isNanoBanana3 ? background : "auto";
+  const isUpscale = effectiveTask === "upscale";
+  const isSvgLayering = effectiveTask === "svg_layering";
   const isGif = supportsGif && outputFormat === "gif";
+  const ratioDisabled = isGif || isUpscale;
+  const effectiveRatio: GenerateImageInput["ratio"] = ratioDisabled
+    ? "auto"
+    : availableRatios.includes(ratio)
+      ? ratio
+      : "auto";
   const invalidAnimation = isGif && (!Number.isInteger(frameCount) || frameCount < 2 || frameCount > 16
     || !Number.isInteger(frameDurationMs) || frameDurationMs < 20 || frameDurationMs > 2000 || frameDurationMs % 10 !== 0);
   const resolvedImageUrl = artifactBffUrl(imageUrl);
@@ -215,10 +254,12 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
       generateImageAction(
         {
           prompt: prompt.trim(),
-          resolution,
-          ratio: isGif ? "auto" : ratio,
+          resolution: effectiveResolution,
+          ratio: effectiveRatio,
           outputFormat: isGif ? "gif" : "png",
           ...(isGif ? { frameCount, frameDurationMs } : {}),
+          ...(isNanoBanana3 && effectiveBackground !== "auto" ? { background: effectiveBackground } : {}),
+          ...(isNanoBanana3 && effectiveTask !== "generate" ? { imageTask: effectiveTask } : {}),
           references,
           ...selectedConfigPayload(selectedConfig),
         },
@@ -333,9 +374,13 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
     setReferences((current) => current.slice(0, nextMax));
   };
 
+  const canGenerate = (isUpscale ? references.length > 0 : Boolean(prompt.trim()))
+    && Boolean(selectedConfig)
+    && !generateMutation.isPending
+    && !invalidAnimation;
+
   const generate = () => {
-    const content = prompt.trim();
-    if (!content || !selectedConfig || generateMutation.isPending || invalidAnimation) {
+    if (!canGenerate) {
       return;
     }
     requestController.current = new AbortController();
@@ -480,16 +525,17 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
                 {t("images.resolution")}
               </label>
               <Select
-                value={resolution}
+                value={effectiveResolution}
+                disabled={isGemini25FlashImage}
                 onValueChange={(value) =>
                   setResolution(value as GenerateImageInput["resolution"])
                 }
               >
                 <SelectTrigger className="h-9 w-full text-xs">
-                  <SelectValue>{resolution}</SelectValue>
+                  <SelectValue>{isGemini25FlashImage ? t("images.auto") : effectiveResolution}</SelectValue>
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
-                  {resolutions.map((item) => (
+                  {availableResolutions.map((item) => (
                     <SelectItem key={item} value={item} label={item} className="text-xs">
                       {item}
                     </SelectItem>
@@ -503,15 +549,15 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
                 {t("images.ratio")}
               </label>
               <Select
-                value={isGif ? "auto" : ratio}
-                disabled={isGif}
+                value={effectiveRatio}
+                disabled={ratioDisabled}
                 onValueChange={(value) => setRatio(value as GenerateImageInput["ratio"])}
               >
                 <SelectTrigger className="h-9 w-full text-xs">
-                  <SelectValue>{isGif || ratio === "auto" ? t("images.auto") : ratio}</SelectValue>
+                  <SelectValue>{effectiveRatio === "auto" ? t("images.auto") : effectiveRatio}</SelectValue>
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false} className="max-h-60">
-                  {ratios.map((item) => (
+                  {availableRatios.map((item) => (
                     <SelectItem
                       key={item}
                       value={item}
@@ -525,6 +571,83 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
               </Select>
             </div>
           </div>
+
+          {isNanoBanana3 ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-foreground/90" id="image-task-label">
+                    {t("images.task")}
+                  </label>
+                  <Select
+                    value={effectiveTask}
+                    onValueChange={(value) => setImageTask((value as ImageTaskMode) || "generate")}
+                  >
+                    <SelectTrigger className="h-9 w-full text-xs" aria-labelledby="image-task-label">
+                      <SelectValue>
+                        {t(
+                          effectiveTask === "upscale"
+                            ? "images.taskUpscale"
+                            : effectiveTask === "svg_layering"
+                              ? "images.taskSvgLayering"
+                              : "images.taskGenerate"
+                        )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectItem value="generate" label={t("images.taskGenerate")} className="text-xs">
+                        {t("images.taskGenerate")}
+                      </SelectItem>
+                      <SelectItem value="upscale" label={t("images.taskUpscale")} className="text-xs">
+                        {t("images.taskUpscale")}
+                      </SelectItem>
+                      <SelectItem value="svg_layering" label={t("images.taskSvgLayering")} className="text-xs">
+                        {t("images.taskSvgLayering")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-semibold text-foreground/90" id="image-background-label">
+                    {t("images.background")}
+                  </label>
+                  <Select
+                    value={effectiveBackground}
+                    onValueChange={(value) => setBackground((value as ImageBackgroundMode) || "auto")}
+                  >
+                    <SelectTrigger className="h-9 w-full text-xs" aria-labelledby="image-background-label">
+                      <SelectValue>
+                        {t(
+                          effectiveBackground === "transparent"
+                            ? "images.backgroundTransparent"
+                            : effectiveBackground === "opaque"
+                              ? "images.backgroundOpaque"
+                              : "images.backgroundAuto"
+                        )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectItem value="auto" label={t("images.backgroundAuto")} className="text-xs">
+                        {t("images.backgroundAuto")}
+                      </SelectItem>
+                      <SelectItem value="transparent" label={t("images.backgroundTransparent")} className="text-xs">
+                        {t("images.backgroundTransparent")}
+                      </SelectItem>
+                      <SelectItem value="opaque" label={t("images.backgroundOpaque")} className="text-xs">
+                        {t("images.backgroundOpaque")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+              {isUpscale ? (
+                <p className="text-[11px] text-muted-foreground">{t("images.upscaleHint")}</p>
+              ) : isSvgLayering ? (
+                <p className="text-[11px] text-muted-foreground">{t("images.svgLayeringHint")}</p>
+              ) : null}
+            </div>
+          ) : null}
 
           {supportsGif ? (
             <div className="space-y-3">
@@ -765,20 +888,32 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
                       setFrameDurationMs(savedFrameDuration >= 20 && savedFrameDuration <= 2000 ? savedFrameDuration : 200);
                       const savedResolution = historyOption(item, "resolution");
                       const savedRatio = historyOption(item, "ratio");
-                      if (savedResolution && resolutions.includes(savedResolution as GenerateImageInput["resolution"])) {
-                        setResolution(savedResolution as GenerateImageInput["resolution"]);
+                      const savedBackground = historyOption(item, "background");
+                      const savedTask = historyOption(item, "imageTask");
+                      if (savedResolution && allResolutions.includes(savedResolution as ImageResolution)) {
+                        setResolution(savedResolution as ImageResolution);
                       }
                       if (savedRatio && ratios.includes(savedRatio as GenerateImageInput["ratio"])) {
                         setRatio(savedRatio as GenerateImageInput["ratio"]);
                       }
+                      setBackground(
+                        savedBackground === "transparent" || savedBackground === "opaque" ? savedBackground : "auto"
+                      );
+                      setImageTask(
+                        savedTask === "upscale" || savedTask === "svg_layering" ? savedTask : "generate"
+                      );
                     }}
                     className="flex min-w-0 flex-1 gap-2.5 text-left cursor-pointer"
                     aria-label={t("images.viewHistoryItem")}
                   >
-                    <ImageHistoryThumbnail url={item.thumbnailUrl} active={active} scrollRootRef={historyScrollRef} />
+                    <ImageHistoryThumbnail
+                      url={item.thumbnailUrl ?? (historyOption(item, "outputFormat") === "svg" ? item.url : null)}
+                      active={active}
+                      scrollRootRef={historyScrollRef}
+                    />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-xs font-semibold text-foreground">
-                        {item.prompt}
+                        {item.prompt || (historyOption(item, "imageTask") === "upscale" ? t("images.taskUpscale") : "")}
                       </span>
                       <GeneratedModelLine provider={item.provider} model={item.model} className="mt-0.5 text-muted-foreground" />
                       <span className="mt-0.5 block text-[10px] text-muted-foreground">
@@ -832,7 +967,7 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
           ) : <Button
             className="h-10 min-w-0 flex-1 gap-2 rounded-xl font-bold shadow-md cursor-pointer transition-all active:scale-[0.99]"
             onClick={generate}
-            disabled={!prompt.trim() || !selectedConfig || generateMutation.isPending || invalidAnimation}
+            disabled={!canGenerate}
           >
             <Sparkles className="size-4" />
             {t("images.generateNow")}

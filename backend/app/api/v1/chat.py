@@ -39,12 +39,16 @@ def get_artifact(token: str) -> FileResponse:
         path, filename, media_type, inline = artifact_from_token(token)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+    headers = {"Cache-Control": "private, max-age=3600"}
+    if media_type == "image/svg+xml":
+        # 禁止内联 SVG 直接打开时执行脚本，<img> 渲染与下载不受影响。
+        headers["Content-Security-Policy"] = "sandbox"
     return FileResponse(
         path,
         media_type=media_type,
         filename=filename,
         content_disposition_type="inline" if inline else "attachment",
-        headers={"Cache-Control": "private, max-age=3600"},
+        headers=headers,
     )
 
 
