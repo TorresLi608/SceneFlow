@@ -118,12 +118,12 @@ const IMAGE_CATALOG_MODELS: Record<string, string[]> = {
 };
 
 function isNanoBanana3Model(provider: string, model: string) {
-  return provider === "gemini" && /^(?:gemini-)?nano-banana-3(?:-|$)/i.test(model.trim());
+  return provider === "gemini" && /^(?:gemini[\s-]+)?nano[\s-]+banana[\s-]+3(?:[\s-]|$)/i.test(model.trim());
 }
 
 /** 按官方能力返回图片模型默认的最多参考图数量。 */
 function defaultImageMaxReferences(provider: string, model: string) {
-  const normalized = model.trim().toLowerCase();
+  const normalized = model.trim().toLowerCase().replace(/\s+/g, "-");
   if (provider === "gemini") {
     if (normalized.startsWith("gemini-2.5-flash-image")) {
       return 3;

@@ -207,14 +207,15 @@ function ImageGenerationEditor({ active, configs, officialConfigs, onReset }: Im
   const maxReferenceImages = selectedConfig?.imageMaxReferenceImages ?? 4;
   const isGemini = selectedConfig?.provider === "gemini";
   const selectedModelLower = (selectedConfig?.modelSeries ?? "").trim().toLowerCase();
+  const selectedModelSlug = selectedModelLower.replace(/\s+/g, "-");
   const supportsGif = selectedConfig?.provider === "openai"
     && /^gpt-image-2\.6(?:-|$)/.test(selectedModelLower);
   const isNanoBanana3 = isGemini
-    && /^(?:gemini-)?nano-banana-3(?:-|$)/.test(selectedModelLower);
-  const isGemini25FlashImage = isGemini && selectedModelLower.startsWith("gemini-2.5-flash-image");
+    && /^(?:gemini-)?nano-banana-3(?:-|$)/.test(selectedModelSlug);
+  const isGemini25FlashImage = isGemini && selectedModelSlug.startsWith("gemini-2.5-flash-image");
   const supportsGemini512 = isNanoBanana3 || (
     isGemini
-    && /^(?:(?:gemini-)?nano-banana-2\.1|gemini-3\.1-flash(?:-lite)?-image)(?:-|$)/.test(selectedModelLower)
+    && /^(?:(?:gemini-)?nano-banana-2\.1|gemini-3\.1-flash(?:-lite)?-image)(?:-|$)/.test(selectedModelSlug)
   );
   const availableResolutions = isNanoBanana3
     ? nanoBanana3Resolutions

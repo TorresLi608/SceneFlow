@@ -340,8 +340,8 @@ def normalize_base_url(value: str) -> str:
 
 
 def normalize_model(provider: str, value: str) -> str:
-    value = (value or "").strip()
-    return value.lower() if value and provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok", "sand"} else value
+    # 保留模型 ID 原始大小写（仅去首尾空白），避免区分大小写的中转站（如 "Nano Banana 3"）因被强制小写而调用失败。
+    return (value or "").strip()
 
 
 def validate_config_fields(purpose: str, provider: str, model: str, base_url: str = "") -> None:
@@ -405,7 +405,7 @@ def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | Non
     else:
         api_key = str(payload.get("apiKey", "")).strip()
     validate_config_fields(purpose, provider, model, base_url)
-    normalized_model = model.lower()
+    normalized_model = "-".join(model.strip().lower().split())
     if purpose == "image" and provider == "gemini":
         if normalized_model.startswith("gemini-2.5-flash-image"):
             default_image_limit = 3
