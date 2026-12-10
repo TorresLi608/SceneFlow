@@ -214,3 +214,26 @@ export function configsByPurpose(
     return acc;
   }, {});
 }
+
+const SUPPORTED_VIDEO_PROVIDERS = new Set(
+  providerOptions.video.map((option) => option.value)
+);
+
+/** 判断模型配置是否可在独立「视频生成」页面选用，统一复用视频供应商目录，避免新增供应商被遗漏。 */
+export function isSupportedVideoConfig(
+  config: Pick<UserConfig, "purpose" | "provider" | "isEnabled" | "modelSeries">
+): boolean {
+  const provider = config.provider === "google" ? "gemini" : config.provider;
+  return (
+    config.purpose === "video" &&
+    SUPPORTED_VIDEO_PROVIDERS.has(provider) &&
+    config.isEnabled &&
+    Boolean(config.modelSeries.trim())
+  );
+}
+
+/** 判断视频供应商是否支持在独立视频生成页直接上传本地参考素材（base64 data URI 或服务端中转上传）。 */
+export function acceptsUploadedVideoReferences(provider?: string): boolean {
+  const normalized = provider === "google" ? "gemini" : (provider ?? "");
+  return ["qwen", "gemini", "grok", "sand"].includes(normalized);
+}

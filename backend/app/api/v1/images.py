@@ -182,6 +182,9 @@ async def generate_image(payload: dict[str, Any], user_id: int = Depends(current
     size = ratio if config["provider"] in {"gemini", "qwen", "grok"} or ratio in RATIOS else "auto"
     quality = resolution if config["provider"] in {"gemini", "qwen", "grok"} else QUALITY.get(resolution, "medium")
     extra_options: dict[str, Any] = {**animation}
+    api_protocol = str(config.get("apiProtocol") or "auto")
+    if api_protocol != "auto":
+        extra_options["api_protocol"] = api_protocol
     if raw_background != "auto":
         extra_options["background"] = raw_background
     if image_task:

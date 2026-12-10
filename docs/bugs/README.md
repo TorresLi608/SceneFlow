@@ -10,6 +10,7 @@
 
 | 问题 ID | 检索词 / 模块 | 摘要 | 状态 | 最近更新 | 详情 |
 |---|---|---|---|---|---|
+| BUG-20261210-video-panel-missing-gemini | 视频生成、omni1.2-flash、Veo、gemini、模型看不到、用不了、isVideoConfig、acceptsUploadedReferences、video-generation-panel | 独立视频生成页硬编码供应商白名单遗漏 `gemini`，且未对 `gemini` 开放本地参考素材上传；现改为直接复用 `providerOptions.video` 并将 `gemini` 加入本地上传支持 | 已修复，前端检查与 33 项单测通过；页面待刷新确认 | 2026-12-10 | [独立视频生成页遗漏 Gemini 模型](2026-12-10-video-panel-missing-gemini.md) |
 | BUG-20261210-relay-internal-image-url | 图片生成、Errno 8、nodename nor servname provided、host.docker.internal、image download failed、_openai_image_result、text/html、b64_json、图片加载失败、中转站、Nano Banana 3 | 中转站返回的图片链接含 `host.docker.internal` 或命中 SPA 返回 200 HTML；现对非 GPT-Image 兼容中转默认请求 `b64_json` 并按字节头识别格式，同时保留 URL 内网改写与非图片正文拦截 | 已修复，本地回归通过；真实中转站待重试 | 2026-12-10 | [中转站图片链接返回内网域名](2026-12-10-relay-internal-image-url.md) |
 | BUG-20261210-model-name-lowercased | 模型管理、模型系列、modelSeries、normalize_model、pick_model、大小写、小写、Nano Banana 3、中转站 | `normalize_model` 与 `pick_model` 强制把模型 ID 转为小写，导致区分大小写的中转站（如 `Nano Banana 3`）调用失败；现保留原始大小写并兼容空格别名 | 已修复，本地回归通过；真实中转站待重新保存后验证 | 2026-12-10 | [模型名称保存后被强制转小写](2026-12-10-model-name-lowercased.md) |
 | BUG-20261022-chat-error-log-summary | 错误摘要、错误日志、failed to chat、CHAT_STREAM_FAILED、temperature、HTTPX2、TimeoutException、error_logs | 原先缺少安全诊断；SDK 更新后 HTTPX2 超时/连接类型再次漏识别，现共享 parser 同时支持两套传输 | 已修复，候选全量仅既有迁移失败；本地 13 组回归通过 | 2026-12-02 | [聊天错误日志丢失原因](2026-10-22-chat-error-log-summary.md) |

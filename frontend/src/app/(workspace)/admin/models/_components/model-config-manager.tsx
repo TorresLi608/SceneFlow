@@ -89,7 +89,33 @@ const apiProtocolLabels = {
   responses: "settings.apiProtocolResponses",
   anthropic: "settings.apiProtocolAnthropic",
   gemini: "settings.apiProtocolGemini",
+  openai_images: "settings.apiProtocolOpenaiImages",
+  openai_videos: "settings.apiProtocolOpenaiVideos",
+  gemini_interactions: "settings.apiProtocolGeminiInteractions",
+  gemini_veo: "settings.apiProtocolGeminiVeo",
+  ark: "settings.apiProtocolArk",
+  dashscope: "settings.apiProtocolDashscope",
+  xai: "settings.apiProtocolXai",
+  sand: "settings.apiProtocolSand",
 } as const;
+
+const apiProtocolsByPurpose: Record<ConfigPurpose, ApiProtocol[]> = {
+  general: ["auto", "chat_completions", "responses", "anthropic", "gemini"],
+  script: ["auto", "chat_completions", "responses", "anthropic", "gemini"],
+  image: ["auto", "openai_images", "chat_completions", "gemini", "dashscope", "xai"],
+  video: [
+    "auto",
+    "chat_completions",
+    "openai_videos",
+    "gemini_interactions",
+    "gemini_veo",
+    "ark",
+    "dashscope",
+    "xai",
+    "sand",
+  ],
+  audio: ["auto", "dashscope"],
+};
 
 const videoQualityOptions: VideoCapabilities["qualities"] = [
   "480p",
@@ -153,18 +179,19 @@ function defaultVideoCapabilities(provider: string, model = ""): VideoCapabiliti
   const normalized = model.toLowerCase();
   if (provider === "gemini") {
     const omni = normalized.startsWith("gemini-omni") || normalized.startsWith("omni");
+    const omni12 = omni && normalized.includes("1.2");
     return {
       qualities: omni ? ["720p", "1080p", "4K"] : normalized.startsWith("veo-2") ? ["720p"] : ["720p", "1080p"],
       fps: [],
       aspectRatios: ["16:9", "9:16"],
       promptExtend: false,
       minDuration: omni ? 3 : 8,
-      maxDuration: omni ? 10 : 8,
+      maxDuration: omni ? (omni12 ? 15 : 10) : 8,
       referenceImages: true,
       referenceImagesRequired: false,
-      maxReferenceImages: 1,
-      referenceVideo: false,
-      maxReferenceVideos: 0,
+      maxReferenceImages: omni12 ? 6 : 1,
+      referenceVideo: omni12,
+      maxReferenceVideos: omni12 ? 3 : 0,
       referenceVideosRequired: false,
       referenceAudio: false,
       maxReferenceAudios: 0,
@@ -172,8 +199,8 @@ function defaultVideoCapabilities(provider: string, model = ""): VideoCapabiliti
       audioParam: null,
       audioDefault: false,
       supportsFirstFrame: true,
-      supportsLastFrame: false,
-      supportsStartEndFrames: false,
+      supportsLastFrame: omni12,
+      supportsStartEndFrames: omni12,
     };
   }
   if (provider === "doubao" && normalized.startsWith("doubao-seedance")) {
@@ -488,6 +515,8 @@ export function ModelConfigManager() {
     defaultVideoCapabilities(defaultOption.value)
   );
 
+  // 新建/编辑与筛选仅提供文本、图片、视频、音色四个用途；purposeLabel 保留 general 以便历史存量记录正常回显。
+  const selectablePurposes: ConfigPurpose[] = ["script", "image", "video", "audio"];
   const purposeLabel: Record<ConfigPurpose, string> = {
     general: t("settings.generalPurpose"),
     script: t("settings.scriptPurpose"),
@@ -576,8 +605,10 @@ export function ModelConfigManager() {
   const pageRows = filteredRows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   const options = providerOptions[purpose];
   const isRelay = isRelayConnection(provider, connectionMode);
-  const effectiveApiProtocol: ApiProtocol =
-    purpose === "general" || purpose === "script" ? apiProtocol : "auto";
+  const availableApiProtocols = apiProtocolsByPurpose[purpose] ?? ["auto"];
+  const effectiveApiProtocol: ApiProtocol = availableApiProtocols.includes(apiProtocol)
+    ? apiProtocol
+    : "auto";
   const usesKnownModelList =
     effectiveApiProtocol === "auto" &&
     (["edge", "system"].includes(provider) ||
@@ -650,12 +681,13 @@ export function ModelConfigManager() {
     setIsOfficial(config.source === "official");
     setName(config.name);
     setDescription(config.description);
-    setPurpose(config.purpose);
+    const editablePurpose: ConfigPurpose = config.purpose === "general" ? "script" : config.purpose;
+    setPurpose(editablePurpose);
     setApiProtocol(config.apiProtocol ?? "auto");
     setProvider(config.provider);
     const mode = connectionModeFromConfig(config);
     setConnectionMode(mode);
-    setBaseUrl(config.baseUrl || baseUrlForConnection(config.purpose, config.provider, mode));
+    setBaseUrl(config.baseUrl || baseUrlForConnection(editablePurpose, config.provider, mode));
     setModelSeries(config.modelSeries);
     setShowApiKey(false);
     setModelOptions([]);
@@ -982,9 +1014,9 @@ export function ModelConfigManager() {
             <SelectItem value="all" label={t("admin.allPurposes")} className="text-xs">
               {t("admin.allPurposes")}
             </SelectItem>
-            {Object.entries(purposeLabel).map(([value, label]) => (
-              <SelectItem key={value} value={value} label={label} className="text-xs">
-                {label}
+            {selectablePurposes.map((value) => (
+              <SelectItem key={value} value={value} label={purposeLabel[value]} className="text-xs">
+                {purposeLabel[value]}
               </SelectItem>
             ))}
           </SelectContent>
@@ -1347,9 +1379,9 @@ export function ModelConfigManager() {
                       <SelectValue>{purposeLabel[purpose]}</SelectValue>
                     </SelectTrigger>
                     <SelectContent alignItemWithTrigger={false}>
-                      {Object.entries(purposeLabel).map(([value, label]) => (
-                        <SelectItem key={value} value={value} label={label} className="text-xs">
-                          {label}
+                      {selectablePurposes.map((value) => (
+                        <SelectItem key={value} value={value} label={purposeLabel[value]} className="text-xs">
+                          {purposeLabel[value]}
                         </SelectItem>
                       ))}
                     </SelectContent>
@@ -1424,33 +1456,33 @@ export function ModelConfigManager() {
               </div>
             </div>
 
-            {purpose === "general" || purpose === "script" ? (
-              <FieldGroup>
-                <Field>
-                  <FieldLabel htmlFor="adminConfigApiProtocol">{t("settings.apiProtocol")}</FieldLabel>
-                  <Select
-                    value={apiProtocol}
-                    items={Object.entries(apiProtocolLabels).map(([value, key]) => ({ value, label: t(key) }))}
-                    onValueChange={(value) => {
-                      if (value) setApiProtocol(value as ApiProtocol);
-                      setModelOptions([]);
-                    }}
-                  >
-                    <SelectTrigger id="adminConfigApiProtocol" aria-describedby="adminConfigApiProtocolHint" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent alignItemWithTrigger={false}>
-                      <SelectGroup>
-                        {Object.entries(apiProtocolLabels).map(([value, key]) => (
-                          <SelectItem key={value} value={value} label={t(key)}>{t(key)}</SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
-                  <FieldDescription id="adminConfigApiProtocolHint">{t("settings.apiProtocolHint")}</FieldDescription>
-                </Field>
-              </FieldGroup>
-            ) : null}
+            <FieldGroup>
+              <Field>
+                <FieldLabel htmlFor="adminConfigApiProtocol">{t("settings.apiProtocol")}</FieldLabel>
+                <Select
+                  value={effectiveApiProtocol}
+                  items={availableApiProtocols.map((value) => ({ value, label: t(apiProtocolLabels[value]) }))}
+                  onValueChange={(value) => {
+                    if (value) setApiProtocol(value as ApiProtocol);
+                    setModelOptions([]);
+                  }}
+                >
+                  <SelectTrigger id="adminConfigApiProtocol" aria-describedby="adminConfigApiProtocolHint" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {availableApiProtocols.map((value) => (
+                        <SelectItem key={value} value={value} label={t(apiProtocolLabels[value])}>
+                          {t(apiProtocolLabels[value])}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <FieldDescription id="adminConfigApiProtocolHint">{t("settings.apiProtocolHint")}</FieldDescription>
+              </Field>
+            </FieldGroup>
 
             {/* 模块 2: 连接凭证与模型系列 */}
             <div className="space-y-3 rounded-2xl border border-border/70 bg-card/40 p-4">
@@ -2114,11 +2146,9 @@ export function ModelConfigManager() {
 
           {viewingConfig ? (
             <div className="p-5 space-y-3.5 text-xs">
-              {viewingConfig.purpose === "general" || viewingConfig.purpose === "script" ? (
-                <p className="text-muted-foreground">
-                  {t("settings.apiProtocol")}: {t(apiProtocolLabels[viewingConfig.apiProtocol ?? "auto"] ?? apiProtocolLabels.auto)}
-                </p>
-              ) : null}
+              <p className="text-muted-foreground">
+                {t("settings.apiProtocol")}: {t(apiProtocolLabels[viewingConfig.apiProtocol ?? "auto"] ?? apiProtocolLabels.auto)}
+              </p>
               <div className={cn("grid gap-2.5", isSuperAdmin ? "grid-cols-2" : "grid-cols-1 sm:grid-cols-3")}>
                 <div className="rounded-xl border border-border/60 bg-muted/20 p-2.5">
                   <span className="text-[11px] text-muted-foreground block">{t("settings.purpose")}</span>

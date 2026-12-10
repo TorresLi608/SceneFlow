@@ -120,6 +120,7 @@ def create_chat_tools(session_id: str, image_config: dict[str, Any] | None, user
                 quality,
                 image_config.get("baseUrl", ""),
                 provider,
+                api_protocol=image_config.get("apiProtocol", "auto"),
             )
             if user_id is not None:
                 record_usage(user_id, image_config, "agent_image", started_at, quantity=1)

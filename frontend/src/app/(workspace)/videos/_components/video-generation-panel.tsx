@@ -53,6 +53,7 @@ import { artifactBffUrl } from "@/lib/artifact-url";
 import { configName, generationModelLabel } from "@/lib/config-format";
 import { resolveRequestError } from "@/lib/http/errors";
 import { useI18n } from "@/lib/i18n";
+import { acceptsUploadedVideoReferences, isSupportedVideoConfig } from "@/lib/model-providers";
 import { cn } from "@/lib/utils";
 import type { UserConfig } from "@/types/auth";
 import type { GenerationHistoryListResponse } from "@/types/generation-history";
@@ -78,12 +79,7 @@ function selectedConfigPayload(config: UserConfig | undefined) {
 }
 
 function isVideoConfig(config: UserConfig) {
-  return (
-    config.purpose === "video" &&
-    ["doubao", "qwen", "grok", "sand"].includes(config.provider) &&
-    config.isEnabled &&
-    Boolean(config.modelSeries.trim())
-  );
+  return isSupportedVideoConfig(config);
 }
 
 function readFileAsDataUrl(file: File) {
@@ -195,10 +191,9 @@ function VideoGenerationEditor({
     (config) => configSelectValue(config) === effectiveConfigId
   );
   const capabilities = selectedConfig?.videoCapabilities;
-  // Qwen uploads local files to temporary OSS, Sand AI uploads to `/v1/assets`, and xAI accepts
-  // base64 data URIs directly, so all three keep uploaded references; the other providers only
-  // take public URLs here.
-  const acceptsUploadedReferences = ["qwen", "grok", "sand"].includes(selectedConfig?.provider ?? "");
+  // Qwen 上传临时 OSS、Sand AI 上传 /v1/assets，Gemini（原生与兼容中转）和 xAI 直接支持 base64 data URI，
+  // 均保留本地上传参考素材；仅 Doubao 在此页要求公网 URL。
+  const acceptsUploadedReferences = acceptsUploadedVideoReferences(selectedConfig?.provider);
   const visibleReferences = acceptsUploadedReferences ? references : references.filter((item) => item.url);
   const visibleReferenceVideos = acceptsUploadedReferences
     ? referenceVideos

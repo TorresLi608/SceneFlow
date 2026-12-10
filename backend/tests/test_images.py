@@ -274,6 +274,23 @@ def test_openai_compatible_image_rewrites_internal_relay_download_host() -> None
     assert b64_result.data == jpeg_bytes and b64_result.format == "jpg"
     assert generate_b64.call_args.kwargs["response_format"] == "b64_json"
 
+    # api_protocol="chat_completions" 走 /v1/chat/completions 并从 Markdown 图链提取图片。
+    chat_body = {"choices": [{"message": {"content": "![result](https://relay.example.test/out/img.jpg)"}}]}
+    chat_post_resp = Mock(status_code=200, json=Mock(return_value=chat_body), text="")
+    chat_dl_resp = Mock(content=jpeg_bytes, headers={"content-type": "image/jpeg"}, raise_for_status=Mock())
+    chat_http = AsyncMock()
+    chat_http.__aenter__.return_value = chat_http
+    chat_http.post.return_value = chat_post_resp
+    chat_http.get.return_value = chat_dl_resp
+    with patch("app.llms.router.httpx.AsyncClient", return_value=chat_http):
+        chat_img = asyncio.run(
+            ModelRouter().generate_image(
+                "test-key", "Nano Banana 3", "draw a koi", base_url="https://relay.example.test/v1", provider="gemini", api_protocol="chat_completions"
+            )
+        )
+    assert chat_img.data == jpeg_bytes and chat_img.format == "jpg"
+    assert chat_http.post.call_args.args[0] == "https://relay.example.test/v1/chat/completions"
+
     # 若中转站图片链接返回 200 HTML（如 SPA 回退页），必须拒绝而不是把 HTML 存成 .png。
     html_response = Mock(
         content=b"<!doctype html><html><body>New API</body></html>",
@@ -863,6 +880,80 @@ def test_nano_banana_3_wire_contract_and_endpoint_validation() -> None:
     }
 
 
+def test_image_api_protocol_explicit_routing() -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+    png_b64 = base64.b64encode(png_bytes).decode()
+    cfg = {
+        "id": 22,
+        "provider": "gemini",
+        "model": "Nano Banana 3",
+        "apiKey": "relay-key",
+        "baseUrl": "https://relay.example.com/v1",
+        "apiProtocol": "chat_completions",
+    }
+    gen_mock = AsyncMock(return_value=SimpleNamespace(data=png_bytes, format="png", preview_data=None))
+    persist_mock = Mock(return_value={"id": "rec-proto", "url": "/signed/rec-proto", "options": {}})
+    with (
+        patch("app.api.v1.images.active_model_config", return_value=cfg),
+        patch("app.api.v1.images.require_model_balance"),
+        patch("app.api.v1.images.record_usage"),
+        patch("app.api.v1.images.models.generate_image", gen_mock),
+        patch("app.api.v1.images.persist_image", persist_mock),
+    ):
+        asyncio.run(generate_image({"prompt": "draw a cat", "resolution": "1K"}, user_id=1))
+    assert gen_mock.call_args.kwargs["api_protocol"] == "chat_completions"
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeResponse:
+        status_code = 200
+        text = ""
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": f"![result](data:image/png;base64,{png_b64})",
+                        }
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> FakeResponse:
+            captured.append((url, json))
+            return FakeResponse()
+
+    router = ModelRouter()
+    with patch("app.llms.router.httpx.AsyncClient", FakeAsyncClient):
+        result = asyncio.run(
+            router.generate_image(
+                "relay-key",
+                "Nano Banana 3",
+                "draw a cat",
+                "16:9",
+                "1K",
+                "https://relay.example.com/v1",
+                "gemini",
+                api_protocol="chat_completions",
+            )
+        )
+    assert captured and captured[0][0] == "https://relay.example.com/v1/chat/completions"
+    assert captured[0][1]["model"] == "Nano Banana 3"
+    assert result.format == "png"
+    assert result.data == png_bytes
+
+
 if __name__ == "__main__":
     test_generate_image_records_usage_without_references()
     test_generate_image_enforces_configured_reference_limit()
@@ -887,3 +978,4 @@ if __name__ == "__main__":
     test_grok_relay_image_uses_openai_compatibility()
     test_oversized_reference_and_chat_images_are_auto_compressed_under_limit()
     test_nano_banana_3_wire_contract_and_endpoint_validation()
+    test_image_api_protocol_explicit_routing()

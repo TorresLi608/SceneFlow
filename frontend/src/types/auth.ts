@@ -106,7 +106,20 @@ export interface RedemptionHistoryResponse {
   pagination: Pagination;
 }
 
-export type ApiProtocol = "auto" | "chat_completions" | "responses" | "anthropic" | "gemini";
+export type ApiProtocol =
+  | "auto"
+  | "chat_completions"
+  | "responses"
+  | "anthropic"
+  | "gemini"
+  | "openai_images"
+  | "openai_videos"
+  | "gemini_interactions"
+  | "gemini_veo"
+  | "ark"
+  | "dashscope"
+  | "xai"
+  | "sand";
 
 export interface UserConfig extends ModelPricing {
   id: number;

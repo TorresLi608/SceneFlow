@@ -42,7 +42,28 @@ CHAT_BASE_URLS = {
     "anthropic": "https://api.anthropic.com",
     "grok": "https://api.x.ai/v1",
 }
-API_PROTOCOLS = {"auto", "chat_completions", "responses", "anthropic", "gemini"}
+TEXT_API_PROTOCOLS = frozenset({"auto", "chat_completions", "responses", "anthropic", "gemini"})
+IMAGE_API_PROTOCOLS = frozenset({"auto", "openai_images", "chat_completions", "gemini", "dashscope", "xai"})
+VIDEO_API_PROTOCOLS = frozenset({
+    "auto",
+    "chat_completions",
+    "openai_videos",
+    "gemini_interactions",
+    "gemini_veo",
+    "ark",
+    "dashscope",
+    "xai",
+    "sand",
+})
+AUDIO_API_PROTOCOLS = frozenset({"auto", "dashscope"})
+API_PROTOCOLS_BY_PURPOSE = {
+    "general": TEXT_API_PROTOCOLS,
+    "script": TEXT_API_PROTOCOLS,
+    "image": IMAGE_API_PROTOCOLS,
+    "video": VIDEO_API_PROTOCOLS,
+    "audio": AUDIO_API_PROTOCOLS,
+}
+API_PROTOCOLS = frozenset().union(*API_PROTOCOLS_BY_PURPOSE.values())
 GEMINI_IMAGE_BASE_URL = "https://generativelanguage.googleapis.com"
 QWEN_MEDIA_BASE_URL = "https://dashscope.aliyuncs.com/api/v1"
 GROK_BASE_URL = "https://api.x.ai/v1"
@@ -672,7 +693,7 @@ def _qwen_image_size(aspect_ratio: str, resolution: str, has_images: bool, model
 class ModelRouter:
     def chat_model(self, provider: str, api_key: str, model: str, base_url: str = "", *, api_protocol: str = "auto", **kwargs: Any) -> Any:
         provider = provider.strip().lower()
-        if api_protocol not in API_PROTOCOLS:
+        if api_protocol not in TEXT_API_PROTOCOLS:
             raise ValueError("invalid apiProtocol")
         model = pick_model(provider, model)
         # Fable 5 endpoints can reject non-default sampling temperatures.
@@ -724,12 +745,19 @@ class ModelRouter:
         provider = provider.strip().lower()
         if api_protocol not in API_PROTOCOLS:
             raise ValueError("invalid apiProtocol")
-        if api_protocol == "gemini":
+        discovery_protocol = (
+            "gemini"
+            if api_protocol in {"gemini_interactions", "gemini_veo"}
+            else api_protocol
+            if api_protocol in TEXT_API_PROTOCOLS
+            else "auto"
+        )
+        if discovery_protocol == "gemini":
             async with genai.Client(api_key=api_key.strip(), http_options=types.HttpOptions(timeout=20_000, **_gemini_native_options(base_url))).aio as client:
                 response = await client.models.list()
                 return sorted({str(item.name).removeprefix("models/") async for item in response if item.name})
-        if api_protocol == "anthropic" or (api_protocol == "auto" and provider == "anthropic"):
-            if api_protocol == "anthropic":
+        if discovery_protocol == "anthropic" or (discovery_protocol == "auto" and provider == "anthropic"):
+            if discovery_protocol == "anthropic":
                 base_url = base_url.strip().rstrip("/").removesuffix("/v1")
             async with AsyncAnthropic(
                 api_key=api_key.strip(),
@@ -1016,23 +1044,28 @@ class ModelRouter:
         frame_duration_ms: int = 200,
         background: str | None = None,
         image_task: str | None = None,
+        api_protocol: str = "auto",
     ) -> ImageResult:
         provider = provider.strip().lower()
+        if api_protocol not in IMAGE_API_PROTOCOLS:
+            raise ValueError(f"unsupported image api_protocol: {api_protocol}")
         if output_format == "gif" and not supports_image_gif(provider, model):
             raise ValueError("GIF output requires an OpenAI GPT Image 2.6 model")
         if (background and background != "auto") or image_task:
             if not is_nano_banana_3_model(provider, model):
                 raise ValueError("background and imageTask options require a Gemini Nano Banana 3 model")
-        if provider == "qwen" and _is_native_qwen_image_url(base_url):
+        if api_protocol == "dashscope" or (api_protocol == "auto" and provider == "qwen" and _is_native_qwen_image_url(base_url)):
             return await self._generate_qwen_image(api_key, model, prompt, [], size, quality, base_url)
-        if provider == "gemini" and _is_native_gemini_image_url(base_url):
+        if api_protocol == "gemini" or (api_protocol == "auto" and provider == "gemini" and _is_native_gemini_image_url(base_url)):
             return await self._generate_gemini_image(
                 api_key, model, prompt, [], size, quality, base_url, background=background, image_task=image_task
             )
-        if provider == "grok" and _is_native_grok_image_url(base_url):
+        if api_protocol == "xai" or (api_protocol == "auto" and provider == "grok" and _is_native_grok_image_url(base_url)):
             return await self._generate_grok_image(api_key, model, prompt, [], size, quality, base_url)
         if image_task:
             raise ValueError("upscale and svg_layering tasks require the native Gemini API endpoint")
+        if api_protocol == "chat_completions":
+            return await self._generate_chat_completions_image(api_key, model, prompt, [], base_url, provider)
 
         extra_body: dict[str, Any] = {}
         if output_format == "gif":
@@ -1086,23 +1119,28 @@ class ModelRouter:
         frame_duration_ms: int = 200,
         background: str | None = None,
         image_task: str | None = None,
+        api_protocol: str = "auto",
     ) -> ImageResult:
         provider = provider.strip().lower()
+        if api_protocol not in IMAGE_API_PROTOCOLS:
+            raise ValueError(f"unsupported image api_protocol: {api_protocol}")
         if output_format == "gif" and not supports_image_gif(provider, model):
             raise ValueError("GIF output requires an OpenAI GPT Image 2.6 model")
         if (background and background != "auto") or image_task:
             if not is_nano_banana_3_model(provider, model):
                 raise ValueError("background and imageTask options require a Gemini Nano Banana 3 model")
-        if provider == "qwen" and _is_native_qwen_image_url(base_url):
+        if api_protocol == "dashscope" or (api_protocol == "auto" and provider == "qwen" and _is_native_qwen_image_url(base_url)):
             return await self._generate_qwen_image(api_key, model, prompt, images, size, quality, base_url)
-        if provider == "gemini" and _is_native_gemini_image_url(base_url):
+        if api_protocol == "gemini" or (api_protocol == "auto" and provider == "gemini" and _is_native_gemini_image_url(base_url)):
             return await self._generate_gemini_image(
                 api_key, model, prompt, images, size, quality, base_url, background=background, image_task=image_task
             )
-        if provider == "grok" and _is_native_grok_image_url(base_url):
+        if api_protocol == "xai" or (api_protocol == "auto" and provider == "grok" and _is_native_grok_image_url(base_url)):
             return await self._generate_grok_image(api_key, model, prompt, images, size, quality, base_url)
         if image_task:
             raise ValueError("upscale and svg_layering tasks require the native Gemini API endpoint")
+        if api_protocol == "chat_completions":
+            return await self._generate_chat_completions_image(api_key, model, prompt, images, base_url, provider)
 
         extra_body: dict[str, Any] = {}
         if output_format == "gif":
@@ -1144,6 +1182,78 @@ class ModelRouter:
             raise ValueError(f"provider connection failed (host={urlparse(target_base).hostname}): {cause}") from exc
 
         return await _openai_image_result(response, output_format, fallback_base_url=target_base)
+
+    async def _generate_chat_completions_image(
+        self,
+        api_key: str,
+        model: str,
+        prompt: str,
+        images: list[tuple[str, bytes, str]],
+        base_url: str = "",
+        provider: str = "openai",
+    ) -> ImageResult:
+        """通过 OpenAI Chat Completions (/v1/chat/completions) 生图/垫图，兼容返回 images 数组、Markdown 图链或 base64 的中转站。"""
+        target_base = base_url_for(provider if provider in CHAT_BASE_URLS else "openai", base_url)
+        if images:
+            user_content: Any = [{"type": "text", "text": prompt.strip()}]
+            for _, data, mime_type in images:
+                user_content.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"},
+                })
+        else:
+            user_content = prompt.strip()
+        payload = {"model": model.strip(), "messages": [{"role": "user", "content": user_content}]}
+        headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
+        try:
+            async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as client:
+                response = await client.post(f"{target_base}/chat/completions", headers=headers, json=payload)
+                if response.status_code >= 400:
+                    raise ValueError(f"provider status {response.status_code}: {response.text.strip()[:220]}")
+                body = response.json()
+        except httpx.HTTPError as exc:
+            raise ValueError(f"provider connection failed (host={urlparse(target_base).hostname}): {exc}") from exc
+
+        choices = body.get("choices") or []
+        message = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+        if not isinstance(message, dict):
+            raise ValueError("empty chat completions image response")
+
+        # 1) 优先读取结构化 message.images（OpenRouter / 新版中转格式）
+        for item in message.get("images") or []:
+            if isinstance(item, dict):
+                url = str((item.get("image_url") or {}).get("url") or item.get("url") or "").strip()
+                if url:
+                    return await _openai_image_result(SimpleNamespace(data=[SimpleNamespace(b64_json=None, url=url)]), fallback_base_url=target_base)
+
+        # 2) 解析 message.content 中的结构化 image_url / data URL / Markdown 图片链接
+        content = message.get("content")
+        text_parts: list[str] = []
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "image_url":
+                    url = str((part.get("image_url") or {}).get("url") or "").strip()
+                    if url:
+                        return await _openai_image_result(SimpleNamespace(data=[SimpleNamespace(b64_json=None, url=url)]), fallback_base_url=target_base)
+                elif part.get("type") == "text" and part.get("text"):
+                    text_parts.append(str(part["text"]))
+        elif isinstance(content, str):
+            text_parts.append(content)
+        text = "\n".join(text_parts)
+
+        data_match = re.search(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", text)
+        if data_match:
+            compact = re.sub(r"\s+", "", data_match.group(0))
+            return await _openai_image_result(SimpleNamespace(data=[SimpleNamespace(b64_json=None, url=compact)]), fallback_base_url=target_base)
+
+        md_match = re.search(r"!\[[^\]]*\]\((https?://[^)\s]+)\)", text)
+        url_match = md_match or re.search(r"(https?://[^\s\"'<>)\]]+)", text)
+        if url_match:
+            return await _openai_image_result(SimpleNamespace(data=[SimpleNamespace(b64_json=None, url=url_match.group(1))]), fallback_base_url=target_base)
+
+        raise ValueError("chat completions response contained no image URL or data")
 
     async def _generate_grok_image(
         self,

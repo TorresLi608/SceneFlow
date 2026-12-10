@@ -138,7 +138,7 @@ async def _generate_tone_sheet(
         plan.negative_prompt,
     )
     started_at = time.monotonic()
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = {"api_protocol": config.get("apiProtocol", "auto")}
     if plan.size:
         options["size"] = plan.size
     if plan.quality:
@@ -231,6 +231,7 @@ async def _generate_shot(
             *([references] if references else []),
             base_url=config.get("baseUrl", ""),
             provider=config["provider"],
+            api_protocol=config.get("apiProtocol", "auto"),
             **({"size": plan.size} if plan.size else {}),
             **({"quality": plan.quality} if plan.quality else {}),
         )
