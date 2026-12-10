@@ -18,8 +18,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.callbacks import get_usage_metadata_callback
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI
 import httpx
+import httpx2
 from dashscope.aigc.image_generation import ImageGeneration
 
 from app.services.prompt_service import (
@@ -127,7 +128,8 @@ def is_native_dashscope_host(hostname: str | None) -> bool:
 def pick_model(provider: str, requested: str = "") -> str:
     requested = requested.strip()
     if requested:
-        return requested.lower() if provider in {"deepseek", "doubao", "openai", "gemini", "anthropic", "grok", "sand"} else requested
+        # 保留配置中的原始大小写，确保区分大小写的中转模型 ID 原样透传。
+        return requested
     return {
         "openai": "gpt-4o-mini",
         "deepseek": "deepseek-chat",
@@ -484,15 +486,15 @@ GEMINI_IMAGE_ASPECT_RATIOS = frozenset({
 
 
 def is_nano_banana_3_model(provider: str, model: str) -> bool:
-    """判断是否为 Google Nano Banana 3 图片模型（支持 512/8K、透明背景、高清放大、SVG 分层与 14 张参考图）。"""
+    """判断是否为 Google Nano Banana 3 图片模型（兼容连字符与中转站空格命名，如 Nano Banana 3）。"""
     return provider.strip().lower() == "gemini" and bool(
-        re.match(r"^(?:gemini-)?nano-banana-3(?:-|$)", model.strip().lower())
+        re.match(r"^(?:gemini[\s-]+)?nano[\s-]+banana[\s-]+3(?:[\s-]|$)", model.strip().lower())
     )
 
 
 def gemini_image_supported_sizes(model: str) -> tuple[str, ...]:
     """返回各 Gemini 图片模型官方支持的 image_size 列表；空元组表示不支持传 image_size。"""
-    normalized = model.strip().lower()
+    normalized = re.sub(r"\s+", "-", model.strip().lower())
     if normalized.startswith("gemini-2.5-flash-image"):
         return ()
     if is_nano_banana_3_model("gemini", normalized):
@@ -510,13 +512,55 @@ def _image_response_field(image: Any, name: str) -> Any:
     return image.get(name) if isinstance(image, dict) else getattr(image, name, None)
 
 
-async def _openai_image_result(response: Any, output_format: str = "png") -> ImageResult:
+_INTERNAL_RELAY_IMAGE_HOSTS = frozenset({"host.docker.internal", "localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+
+def _resolve_relay_image_url(url: str, fallback_base_url: str = "") -> tuple[str, Any]:
+    """修正中转站误返回容器内网主机（如 host.docker.internal）的图片下载链接，改写回中转站自身域名。"""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("image response contained an unsupported URL")
+    hostname = (parsed.hostname or "").lower()
+    if hostname in _INTERNAL_RELAY_IMAGE_HOSTS and fallback_base_url:
+        base = urlparse(fallback_base_url)
+        if base.scheme in {"http", "https"} and base.netloc and (base.hostname or "").lower() not in _INTERNAL_RELAY_IMAGE_HOSTS:
+            rewritten = parsed._replace(scheme=base.scheme, netloc=base.netloc).geturl()
+            return rewritten, urlparse(rewritten)
+    return url, parsed
+
+
+def _detect_image_format(data: bytes, fallback: str = "png") -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return fallback
+
+
+def _should_request_b64_json(base_url: str, model: str, output_format: str) -> bool:
+    """对非 GPT-Image 的兼容中转静态图显式请求 b64_json，绕过中转站临时图片链接失效或返回内网域名的问题。
+
+    OpenAI GPT-Image 系列默认返回 b64_json 且部分接口拒绝 response_format 参数，因此不加该字段。
+    """
+    if output_format == "gif":
+        return False
+    if (urlparse(base_url).hostname or "").lower() == "api.openai.com":
+        return False
+    return not model.strip().lower().startswith("gpt-image")
+
+
+async def _openai_image_result(response: Any, output_format: str = "png", *, fallback_base_url: str = "") -> ImageResult:
     """Accept both base64 and URL responses from OpenAI-compatible image gateways."""
     items = getattr(response, "data", None) or []
     image = items[0] if items else None
     b64_json = _image_response_field(image, "b64_json") if image else ""
     if b64_json:
-        return ImageResult(data=base64.b64decode(str(b64_json)), format=output_format)
+        decoded = base64.b64decode(str(b64_json))
+        return ImageResult(data=decoded, format=_detect_image_format(decoded, output_format))
 
     url = str(_image_response_field(image, "url") or "").strip() if image else ""
     if url.startswith("data:image/") and ";base64," in url:
@@ -526,19 +570,27 @@ async def _openai_image_result(response: Any, output_format: str = "png") -> Ima
     if not url:
         raise ValueError("empty image response (expected data[0].b64_json or data[0].url)")
 
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError("image response contained an unsupported URL")
-    async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as client:
-        image_response = await client.get(url)
-        try:
+    download_url, parsed = _resolve_relay_image_url(url, fallback_base_url)
+    try:
+        async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as client:
+            image_response = await client.get(download_url)
             image_response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            raise ValueError(f"image download status {exc.response.status_code}") from exc
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(f"image download status {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        # 仅暴露失败域名，不泄露签名参数，便于区分中转接口失败与返回图片地址不可达。
+        raise ValueError(f"image download failed (host={parsed.hostname}): {exc}") from exc
     if not image_response.content:
         raise ValueError("image URL returned an empty body")
-    mime_type = image_response.headers.get("content-type", "image/png").split(";", 1)[0].strip().lower()
-    return ImageResult(data=image_response.content, format=_image_format_from_mime(mime_type))
+    mime_type = image_response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    head = image_response.content[:64].lstrip().lower()
+    is_non_image_mime = bool(mime_type) and not mime_type.startswith("image/") and mime_type != "application/octet-stream"
+    is_html_or_json = head.startswith((b"<!doctype html", b"<html", b"{")) and mime_type != "image/svg+xml"
+    if is_non_image_mime or is_html_or_json:
+        raise ValueError(
+            f"image download returned non-image content ({mime_type or 'unknown'}) from {parsed.hostname}{parsed.path}"
+        )
+    return ImageResult(data=image_response.content, format=_image_format_from_mime(mime_type or "image/png"))
 
 
 def _gemini_image_size(value: str, model: str = "") -> str | None:
@@ -988,12 +1040,18 @@ class ModelRouter:
         if background in {"transparent", "opaque"}:
             extra_body["background"] = background
 
+        target_base = image_base_url_for("openai", base_url)
         client = AsyncOpenAI(
             api_key=api_key.strip(),
-            base_url=image_base_url_for("openai", base_url),
+            base_url=target_base,
             timeout=GENERATION_TIMEOUT_SECONDS,
             max_retries=0,
         )
+        request_kwargs: dict[str, Any] = {}
+        if _should_request_b64_json(target_base, model, output_format):
+            request_kwargs["response_format"] = "b64_json"
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
         try:
             response = await client.images.generate(
                 model=model.strip(),
@@ -1002,12 +1060,15 @@ class ModelRouter:
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
                 # Installed SDK predates animation fields; extra_body also works for multipart edits.
-                **({"extra_body": extra_body} if extra_body else {}),
+                **request_kwargs,
             )
         except APIStatusError as exc:
             raise ValueError(f"provider status {exc.status_code}: {exc.response.text.strip()[:220]}") from exc
+        except APIConnectionError as exc:
+            cause = exc.__cause__ or exc
+            raise ValueError(f"provider connection failed (host={urlparse(target_base).hostname}): {cause}") from exc
 
-        return await _openai_image_result(response, output_format)
+        return await _openai_image_result(response, output_format, fallback_base_url=target_base)
 
     async def edit_image(
         self,
@@ -1049,9 +1110,10 @@ class ModelRouter:
         if background in {"transparent", "opaque"}:
             extra_body["background"] = background
 
+        target_base = image_base_url_for("openai", base_url)
         client = AsyncOpenAI(
             api_key=api_key.strip(),
-            base_url=image_base_url_for("openai", base_url),
+            base_url=target_base,
             timeout=GENERATION_TIMEOUT_SECONDS,
             max_retries=0,
         )
@@ -1060,6 +1122,11 @@ class ModelRouter:
             file = BytesIO(data)
             file.name = name
             files.append((name, file, mime_type))
+        request_kwargs: dict[str, Any] = {}
+        if _should_request_b64_json(target_base, model, output_format):
+            request_kwargs["response_format"] = "b64_json"
+        if extra_body:
+            request_kwargs["extra_body"] = extra_body
         try:
             response = await client.images.edit(
                 model=model.strip(),
@@ -1068,12 +1135,15 @@ class ModelRouter:
                 size=_openai_image_size("auto" if output_format == "gif" else size, base_url, output_format, model),
                 quality=_openai_image_quality(quality),
                 output_format=output_format,
-                **({"extra_body": extra_body} if extra_body else {}),
+                **request_kwargs,
             )
         except APIStatusError as exc:
             raise ValueError(f"provider status {exc.status_code}: {exc.response.text.strip()[:220]}") from exc
+        except APIConnectionError as exc:
+            cause = exc.__cause__ or exc
+            raise ValueError(f"provider connection failed (host={urlparse(target_base).hostname}): {cause}") from exc
 
-        return await _openai_image_result(response, output_format)
+        return await _openai_image_result(response, output_format, fallback_base_url=target_base)
 
     async def _generate_grok_image(
         self,
@@ -1131,7 +1201,7 @@ class ModelRouter:
             )
         except APIStatusError as exc:
             raise ValueError(f"provider status {exc.status_code}: {exc.response.text.strip()[:220]}") from exc
-        return await _openai_image_result(response)
+        return await _openai_image_result(response, fallback_base_url=base)
 
     async def _generate_gemini_image(
         self,
@@ -1168,10 +1238,11 @@ class ModelRouter:
         elif image_task == "svg_layering":
             image_config["task"] = "SVG_LAYERING"
 
+        target_base = image_base_url_for("gemini", base_url)
         client = genai.Client(
             api_key=api_key.strip(),
             http_options={
-                "base_url": image_base_url_for("gemini", base_url),
+                "base_url": target_base,
                 # google-genai 3.x defaults Developer API calls to v1; image generation models
                 # and imageConfig/responseModalities require v1beta.
                 "api_version": "v1beta",
@@ -1187,6 +1258,8 @@ class ModelRouter:
                 contents=input_parts,
                 config=types.GenerateContentConfig(**config_kwargs),
             )
+        except (httpx.HTTPError, httpx2.HTTPError) as exc:
+            raise ValueError(f"provider connection failed (host={urlparse(target_base).hostname}): {exc}") from exc
         finally:
             await client.aio.aclose()
 

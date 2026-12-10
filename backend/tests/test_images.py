@@ -234,6 +234,67 @@ def test_openai_compatible_image_downloads_url_response() -> None:
     http_client.get.assert_awaited_once_with("https://images.example.test/result.webp")
 
 
+def test_openai_compatible_image_rewrites_internal_relay_download_host() -> None:
+    response = SimpleNamespace(
+        data=[SimpleNamespace(url="http://host.docker.internal:8000/gemini/tmp/sample_1K.jpg")]
+    )
+    generate = AsyncMock(return_value=response)
+    client = Mock(return_value=SimpleNamespace(images=SimpleNamespace(generate=generate)))
+    downloaded = Mock(
+        content=b"jpeg-bytes",
+        headers={"content-type": "image/jpeg"},
+        raise_for_status=Mock(),
+    )
+    http_client = AsyncMock()
+    http_client.__aenter__.return_value = http_client
+    http_client.get.return_value = downloaded
+
+    with patch("app.llms.router.AsyncOpenAI", client), patch("app.llms.router.httpx.AsyncClient", return_value=http_client):
+        result = asyncio.run(
+            ModelRouter().generate_image(
+                "test-key", "Nano Banana 3", "draw it", base_url="https://relay.example.test/v1", provider="gemini"
+            )
+        )
+
+    assert result.data == b"jpeg-bytes" and result.format == "jpg"
+    assert generate.call_args.kwargs["response_format"] == "b64_json"
+    http_client.get.assert_awaited_once_with("https://relay.example.test/gemini/tmp/sample_1K.jpg")
+
+    # 当中转站直接返回 JPEG b64_json 时，按字节头识别为 jpg 而不误标为 png。
+    jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+    b64_response = SimpleNamespace(data=[SimpleNamespace(b64_json=base64.b64encode(jpeg_bytes).decode(), url=None)])
+    generate_b64 = AsyncMock(return_value=b64_response)
+    client_b64 = Mock(return_value=SimpleNamespace(images=SimpleNamespace(generate=generate_b64)))
+    with patch("app.llms.router.AsyncOpenAI", client_b64):
+        b64_result = asyncio.run(
+            ModelRouter().generate_image(
+                "test-key", "Nano Banana 3", "draw it", base_url="https://relay.example.test/v1", provider="gemini"
+            )
+        )
+    assert b64_result.data == jpeg_bytes and b64_result.format == "jpg"
+    assert generate_b64.call_args.kwargs["response_format"] == "b64_json"
+
+    # 若中转站图片链接返回 200 HTML（如 SPA 回退页），必须拒绝而不是把 HTML 存成 .png。
+    html_response = Mock(
+        content=b"<!doctype html><html><body>New API</body></html>",
+        headers={"content-type": "text/html; charset=utf-8"},
+        raise_for_status=Mock(),
+    )
+    http_client.get.return_value = html_response
+    with patch("app.llms.router.AsyncOpenAI", client), patch("app.llms.router.httpx.AsyncClient", return_value=http_client):
+        try:
+            asyncio.run(
+                ModelRouter().generate_image(
+                    "test-key", "Nano Banana 3", "draw it", base_url="https://relay.example.test/v1", provider="gemini"
+                )
+            )
+        except ValueError as exc:
+            assert "non-image content (text/html)" in str(exc)
+            assert "relay.example.test/gemini/tmp/sample_1K.jpg" in str(exc)
+        else:
+            raise AssertionError("expected HTML response from image URL to be rejected")
+
+
 def test_openai_compatible_image_accepts_data_url_response() -> None:
     edit = AsyncMock(
         return_value=SimpleNamespace(data=[SimpleNamespace(b64_json=None, url="data:image/webp;base64,d2VicA==")])
@@ -596,11 +657,12 @@ def test_nano_banana_3_wire_contract_and_endpoint_validation() -> None:
 
     assert is_nano_banana_3_model("gemini", "gemini-nano-banana-3")
     assert is_nano_banana_3_model("gemini", "nano-banana-3")
+    assert is_nano_banana_3_model("gemini", "Nano Banana 3")
     assert not is_nano_banana_3_model("gemini", "gemini-3-pro-image")
     assert not is_nano_banana_3_model("openai", "gemini-nano-banana-3")
 
     assert _gemini_image_size("512", "gemini-nano-banana-3") == "512"
-    assert _gemini_image_size("8K", "gemini-nano-banana-3") == "8K"
+    assert _gemini_image_size("8K", "Nano Banana 3") == "8K"
     assert _gemini_image_size("512", "gemini-nano-banana-2.1") == "512"
     assert _gemini_image_size("512", "gemini-3.1-flash-image") == "512"
     assert _gemini_image_size("512", "gemini-3.1-flash-lite-image") == "512"
@@ -809,6 +871,7 @@ if __name__ == "__main__":
     test_gemini_image_real_sdk_targets_v1beta_over_httpx2()
     test_openai_image_does_not_retry_provider_errors()
     test_openai_compatible_image_downloads_url_response()
+    test_openai_compatible_image_rewrites_internal_relay_download_host()
     test_openai_compatible_image_accepts_data_url_response()
     test_openai_image_sizes_use_real_sdk_json_and_multipart_contracts()
     test_gpt_image_2_sizes_follow_ratio_and_provider_limits()

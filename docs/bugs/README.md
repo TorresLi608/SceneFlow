@@ -10,6 +10,8 @@
 
 | 问题 ID | 检索词 / 模块 | 摘要 | 状态 | 最近更新 | 详情 |
 |---|---|---|---|---|---|
+| BUG-20261210-relay-internal-image-url | 图片生成、Errno 8、nodename nor servname provided、host.docker.internal、image download failed、_openai_image_result、text/html、b64_json、图片加载失败、中转站、Nano Banana 3 | 中转站返回的图片链接含 `host.docker.internal` 或命中 SPA 返回 200 HTML；现对非 GPT-Image 兼容中转默认请求 `b64_json` 并按字节头识别格式，同时保留 URL 内网改写与非图片正文拦截 | 已修复，本地回归通过；真实中转站待重试 | 2026-12-10 | [中转站图片链接返回内网域名](2026-12-10-relay-internal-image-url.md) |
+| BUG-20261210-model-name-lowercased | 模型管理、模型系列、modelSeries、normalize_model、pick_model、大小写、小写、Nano Banana 3、中转站 | `normalize_model` 与 `pick_model` 强制把模型 ID 转为小写，导致区分大小写的中转站（如 `Nano Banana 3`）调用失败；现保留原始大小写并兼容空格别名 | 已修复，本地回归通过；真实中转站待重新保存后验证 | 2026-12-10 | [模型名称保存后被强制转小写](2026-12-10-model-name-lowercased.md) |
 | BUG-20261022-chat-error-log-summary | 错误摘要、错误日志、failed to chat、CHAT_STREAM_FAILED、temperature、HTTPX2、TimeoutException、error_logs | 原先缺少安全诊断；SDK 更新后 HTTPX2 超时/连接类型再次漏识别，现共享 parser 同时支持两套传输 | 已修复，候选全量仅既有迁移失败；本地 13 组回归通过 | 2026-12-02 | [聊天错误日志丢失原因](2026-10-22-chat-error-log-summary.md) |
 | BUG-20261022-claude-fable-temperature | claude-fable-5、temperature、non-default values、Sonnet 5.5、中转站 | 公共文本路由把非默认温度传给 Fable 5 导致拒绝；现省略该模型的显式温度，覆盖原生/兼容中转与补救调用 | 新 SDK/mock 回归通过；保留前缀限制见详情，真实中转站待验证 | 2026-12-02 | [Fable 温度限制](2026-10-22-claude-fable-temperature.md) |
 | BUG-20261016-chat-fallback-usage-unmetered | 智能问答、输入 0、输出 0、花费为 0、Claude、message_start、message_delta、message_stop、stream_usage、纯文本补救、中转平台 | 应用漏计纯文本补救且 Claude 适配器丢弃 `message_start` 输入用量；现保留并合并已收到的 usage，缺少结束事件时记 warning。当前中转站仍未透传最终输出用量，需其修复协议或更换端点 | 应用侧已修复；新 SDK/mock 计费回归通过，中转站协议仍待实测 | 2026-12-02 | [智能问答补救流用量未计量](2026-10-16-chat-fallback-usage-unmetered.md) |

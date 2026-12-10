@@ -351,8 +351,8 @@ def test_grok_configs_are_valid_for_every_media_purpose() -> None:
             "apiKey": "new-secret-key",
         }
     )
-    # xAI ids are lowercase, and the vendor name is accepted as an alias of the provider.
-    assert (chat["provider"], chat["model"]) == ("grok", "grok-4.7")
+    # 模型 ID 保留原始大小写（避免区分大小写的中转站因被强制小写而调用失败），xai 仍规范化为 grok 供应商。
+    assert (chat["provider"], chat["model"]) == ("grok", "Grok-4.7")
     assert (image["provider"], image["model"]) == ("grok", "grok-imagine-image-2.0")
     assert (video["provider"], video["base_url"]) == ("grok", "https://relay.example.com/v1")
     assert video["video_capabilities"]["supportsLastFrame"] is True
@@ -391,7 +391,7 @@ def test_sand_magi2_config_and_capabilities() -> None:
             "apiKey": "new-secret-key",
         }
     )
-    assert (video["provider"], video["model"], video["base_url"]) == ("sand", "magi-2", "https://api.sand.ai")
+    assert (video["provider"], video["model"], video["base_url"]) == ("sand", "MAGI-2", "https://api.sand.ai")
     caps = video["video_capabilities"]
     assert caps["qualities"] == ["1080p"]
     assert caps["fps"] == []
@@ -792,6 +792,31 @@ def test_audio_switch_survives_the_capability_round_trip() -> None:
     assert overridden["audioParam"] is None and overridden["audioDefault"] is False
 
 
+def test_model_series_preserves_original_casing_for_relays() -> None:
+    from app.llms.router import pick_model
+
+    # 中转站模型 ID 区分大小写（例如 "Nano Banana 3"、"Claude-3.5-Sonnet"），保存与路由时均不可强制小写。
+    for provider, model in (
+        ("gemini", "Nano Banana 3"),
+        ("openai", "GPT-Image-2.6-Sunburst"),
+        ("anthropic", "Claude-3.5-Sonnet"),
+        ("deepseek", "DeepSeek-R1"),
+    ):
+        normalized = normalize_config_payload(
+            {
+                "purpose": "image" if provider in {"gemini", "openai"} else "script",
+                "provider": provider,
+                "baseUrl": "https://relay.example.com/v1",
+                "modelSeries": f"  {model}  ",
+                "apiKey": "relay-secret-key",
+            }
+        )
+        assert normalized["model"] == model
+        assert pick_model(provider, model) == model
+        if provider == "gemini":
+            assert normalized["image_max_reference_images"] == 14
+
+
 if __name__ == "__main__":
     test_config_create_fields_rejects_disabled_default()
     test_discover_models_uses_submitted_connection()
@@ -816,3 +841,4 @@ if __name__ == "__main__":
     test_every_video_provider_resolves_capabilities()
     test_audio_switch_survives_the_capability_round_trip()
     test_api_protocol_round_trip_and_validation()
+    test_model_series_preserves_original_casing_for_relays()
