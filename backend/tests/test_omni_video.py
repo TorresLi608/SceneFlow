@@ -249,6 +249,168 @@ def test_omni_video_route_resolves_configs_persists_history_and_meters() -> None
             database.DB_PATH, artifact_service.PRIVATE_GENERATED_DIR = original_db, original_media
 
 
+def test_omni_chat_completions_streaming_video_protocol() -> None:
+    """api_protocol='chat_completions' 走 POST /v1/chat/completions (stream: true) 并从 SSE 提取下载视频。"""
+    original_client = httpx.AsyncClient
+    seen_requests: list[tuple[str, str, dict | None]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            body = json.loads(request.content)
+            seen_requests.append((request.method, str(request.url), body))
+            sse = (
+                'data: {"choices":[{"delta":{"content":"正在生成视频..."}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"\\n<video src=\\"http://host.docker.internal:8000/videos/omni.mp4\\"></video>"}}]}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        seen_requests.append((request.method, str(request.url), None))
+        return httpx.Response(200, headers={"content-type": "video/mp4"}, content=b"ftyp-omni-mp4")
+
+    with patch("app.services.video_service.httpx.AsyncClient", side_effect=lambda **kwargs: original_client(**kwargs, transport=httpx.MockTransport(handle))):
+        result = asyncio.run(
+            generate_video(
+                provider="gemini",
+                api_key="test-key",
+                model="omni1.2-flash",
+                prompt="A koi pond at sunset",
+                aspect_ratio="16:9",
+                fps=None,
+                duration=8,
+                quality="1080p",
+                base_url="https://relay.example.test/v1",
+                api_protocol="chat_completions",
+            )
+        )
+
+    assert result.data == b"ftyp-omni-mp4" and result.format == "mp4"
+    assert seen_requests[0][0] == "POST"
+    assert seen_requests[0][1] == "https://relay.example.test/v1/chat/completions"
+    sent = seen_requests[0][2]
+    assert sent is not None
+    assert sent["model"] == "omni1.2-flash" and sent["stream"] is True
+    assert sent["generationConfig"]["videoConfig"]["durationSeconds"] == 8
+    # 容器内网域名被安全改写为中转站公网源
+    assert seen_requests[1] == ("GET", "https://relay.example.test/videos/omni.mp4", None)
+
+
+def test_omni_12_capabilities_and_multimodal_limits() -> None:
+    """Omni 1.2 默认能力对齐官方上限：3–15s、最多 6 图、3 视频（11–15s 限 1 段）、首尾帧（3–10s）、无参考音频。"""
+    cap_official = default_video_capabilities("gemini", "gemini-omni-1.2-flash")
+    cap_relay = default_video_capabilities("gemini", "omni1.2-flash")
+    assert cap_official == cap_relay
+    assert (cap_official["minDuration"], cap_official["maxDuration"]) == (3, 15)
+    assert cap_official["maxReferenceImages"] == 6 and cap_official["referenceImages"] is True
+    assert cap_official["maxReferenceVideos"] == 3 and cap_official["referenceVideo"] is True
+    assert cap_official["maxReferenceAudios"] == 0 and cap_official["referenceAudio"] is False
+    assert cap_official["supportsFirstFrame"] and cap_official["supportsLastFrame"] and cap_official["supportsStartEndFrames"]
+
+    video_ref = {"data": "data:video/mp4;base64," + base64.b64encode(b"clip").decode()}
+    audio_ref = {"data": "data:audio/mpeg;base64," + base64.b64encode(b"audio").decode()}
+
+    # 1) 官方 Interactions API：首尾帧 + 多参考图 + 参考视频
+    original_client = httpx.AsyncClient
+    captured_native: list[dict] = []
+
+    def handle_native(request: httpx.Request) -> httpx.Response:
+        captured_native.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "status": "completed",
+            "steps": [{"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", "data": base64.b64encode(b"omni12-mp4").decode()}]}],
+        })
+
+    with patch("app.services.video_service.httpx.AsyncClient", side_effect=lambda **kwargs: original_client(**kwargs, transport=httpx.MockTransport(handle_native))):
+        result = asyncio.run(
+            generate_video(
+                provider="gemini",
+                api_key="test-key",
+                model="gemini-omni-1.2-flash",
+                prompt="hero walks across bridge",
+                aspect_ratio="16:9",
+                fps=None,
+                duration=8,
+                quality="1080p",
+                references=[REFERENCE, REFERENCE],
+                reference_videos=[video_ref, video_ref],
+                first_frame=REFERENCE,
+                last_frame=REFERENCE,
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+            )
+        )
+    assert result.data == b"omni12-mp4"
+    native_input = captured_native[0]["input"]
+    # 2 个首尾帧 + 2 张参考图 + 2 段参考视频 + 1 个文本提示词
+    assert [part["type"] for part in native_input] == ["image", "image", "image", "image", "video", "video", "text"]
+    prompt_text = native_input[-1]["text"]
+    assert "[# Sources <FIRST_FRAME>@Image1 <LAST_FRAME>@Image2]" in prompt_text
+    assert "[# References <IMAGE_REF_0>@Image3 <IMAGE_REF_1>@Image4 <VIDEO_REF_0>@Video1 <VIDEO_REF_1>@Video2]" in prompt_text
+
+    # 2) 中转 Chat Completions 协议：多参考图 + 首尾帧 + 参考视频透传
+    captured_chat: list[dict] = []
+
+    def handle_chat(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            captured_chat.append(json.loads(request.content))
+            sse = 'data: {"choices":[{"delta":{"content":"https://relay.example.test/v.mp4"}}]}\n\ndata: [DONE]\n\n'
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        return httpx.Response(200, headers={"content-type": "video/mp4"}, content=b"chat-omni12-mp4")
+
+    with patch("app.services.video_service.httpx.AsyncClient", side_effect=lambda **kwargs: original_client(**kwargs, transport=httpx.MockTransport(handle_chat))):
+        chat_res = asyncio.run(
+            generate_video(
+                provider="gemini",
+                api_key="test-key",
+                model="omni1.2-flash",
+                prompt="cinematic pan",
+                aspect_ratio="16:9",
+                fps=None,
+                duration=10,
+                quality="1080p",
+                references=[REFERENCE, REFERENCE, REFERENCE],
+                reference_videos=[video_ref],
+                first_frame=REFERENCE,
+                last_frame=REFERENCE,
+                base_url="https://relay.example.test/v1",
+                api_protocol="chat_completions",
+            )
+        )
+    assert chat_res.data == b"chat-omni12-mp4"
+    msg_content = captured_chat[0]["messages"][0]["content"]
+    assert [part["type"] for part in msg_content] == ["text", "image_url", "image_url", "image_url", "image_url", "image_url", "video_url"]
+    assert "<FIRST_FRAME>@Image1 <LAST_FRAME>@Image2" in msg_content[0]["text"]
+    assert "<VIDEO_REF_0>@Video1" in msg_content[0]["text"]
+
+    # 3) 官方约束守卫：超 6 图、3–10s 超 3 视频、11–15s 超 1 视频、首尾帧超 10s、音频输入均应拒绝
+    invalid_cases = [
+        {"duration": 8, "references": [REFERENCE] * 7},
+        {"duration": 8, "reference_videos": [video_ref] * 4},
+        {"duration": 12, "reference_videos": [video_ref] * 2},
+        {"duration": 12, "first_frame": REFERENCE, "last_frame": REFERENCE},
+        {"duration": 8, "reference_audios": [audio_ref]},
+    ]
+    for case in invalid_cases:
+        for proto in ("auto", "chat_completions"):
+            try:
+                asyncio.run(
+                    generate_video(
+                        provider="gemini",
+                        api_key="test-key",
+                        model="omni1.2-flash",
+                        prompt="guard check",
+                        aspect_ratio="16:9",
+                        fps=None,
+                        quality="1080p",
+                        base_url="https://relay.example.test/v1",
+                        api_protocol=proto,
+                        **case,
+                    )
+                )
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected ValueError for {proto} case={case}")
+
+
 if __name__ == "__main__":
     test_omni_configs_catalog_and_model_discovery()
     test_omni_official_inline_output_and_reference_roles()
@@ -256,3 +418,5 @@ if __name__ == "__main__":
     test_omni_relay_preserves_alias_and_uses_video_tasks()
     test_omni_official_failure_timeout_and_media_guards()
     test_omni_video_route_resolves_configs_persists_history_and_meters()
+    test_omni_chat_completions_streaming_video_protocol()
+    test_omni_12_capabilities_and_multimodal_limits()

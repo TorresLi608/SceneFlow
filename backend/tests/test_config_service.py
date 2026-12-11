@@ -357,7 +357,7 @@ def test_grok_configs_are_valid_for_every_media_purpose() -> None:
     assert (video["provider"], video["base_url"]) == ("grok", "https://relay.example.com/v1")
     assert video["video_capabilities"]["supportsLastFrame"] is True
     alias = normalize_config_payload(
-        {"purpose": "general", "provider": "xai", "modelSeries": "grok-4.7", "apiKey": "new-secret-key"}
+        {"purpose": "script", "provider": "xai", "modelSeries": "grok-4.7", "apiKey": "new-secret-key"}
     )
     assert alias["provider"] == "grok"
 
@@ -755,6 +755,14 @@ def test_api_protocol_round_trip_and_validation() -> None:
                 raise AssertionError("accepted a text protocol when switching purpose to image")
             switched = asyncio.run(update_config(personal["id"], {"purpose": "image", "provider": "openai", "modelSeries": "gpt-image-1", "baseUrl": ""}, user_id))["config"]
             assert switched["purpose"] == "image" and switched["apiProtocol"] == "auto"
+            # 图片、视频、音色均支持各自的显式调用协议（如中转视频走 chat_completions、图片走 gemini 原生）。
+            img_proto = normalize_config_payload({"purpose": "image", "provider": "gemini", "modelSeries": "Nano Banana 3", "baseUrl": "https://relay.example/v1", "apiKey": "test-secret", "apiProtocol": "gemini"})
+            assert img_proto["api_protocol"] == "gemini"
+            vid_proto = normalize_config_payload({"purpose": "video", "provider": "gemini", "modelSeries": "omni1.2-flash", "baseUrl": "https://relay.example/v1", "apiKey": "test-secret", "apiProtocol": "chat_completions"})
+            assert vid_proto["api_protocol"] == "chat_completions"
+            assert (vid_proto["video_capabilities"]["minDuration"], vid_proto["video_capabilities"]["maxDuration"]) == (3, 15)
+            aud_proto = normalize_config_payload({"purpose": "audio", "provider": "qwen", "modelSeries": "qwen-voice-design", "apiKey": "test-secret", "apiProtocol": "dashscope"})
+            assert aud_proto["api_protocol"] == "dashscope"
             # discover_models treats explicit null apiProtocol as auto (using KNOWN_MODELS), while explicit protocols hit list_models.
             null_protocol = asyncio.run(discover_models({"provider": "doubao", "baseUrl": "https://ark.cn-beijing.volces.com/api/v3", "apiKey": "", "apiProtocol": None}, user_id))
             assert null_protocol["models"]
@@ -815,6 +823,26 @@ def test_model_series_preserves_original_casing_for_relays() -> None:
         assert pick_model(provider, model) == model
         if provider == "gemini":
             assert normalized["image_max_reference_images"] == 14
+
+    # 取消「通用 (general)」用途：新建或显式改为 general 均返回 400，但历史存量记录仅启停仍兼容。
+    try:
+        normalize_config_payload(
+            {"purpose": "general", "provider": "openai", "modelSeries": "gpt-4o-mini", "apiKey": "test-secret"}
+        )
+    except HTTPException as exc:
+        assert exc.status_code == 400
+    else:
+        raise AssertionError("expected purpose=general to be rejected on create")
+
+    legacy = ModelConfig(
+        purpose="general",
+        provider="openai",
+        model_name="gpt-4o-mini",
+        encrypted_key=encrypt("test-secret"),
+        is_enabled=1,
+    )
+    toggled = normalize_config_payload({"isEnabled": False}, legacy)
+    assert toggled["purpose"] == "general"
 
 
 if __name__ == "__main__":

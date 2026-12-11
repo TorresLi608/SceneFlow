@@ -394,6 +394,7 @@ async def generate_cover(body: GenerateCoverRequest, user_id: int = Depends(curr
             cover_prompt(body.prompt, body.title, visual_style_prompt(body.visual_style, body.style_prompt)),
             base_url=config.get("baseUrl", ""),
             provider=config["provider"],
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         logger.warning("cover generation failed user=%s: %s", user_id, exc)

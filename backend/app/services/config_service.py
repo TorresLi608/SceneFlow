@@ -10,7 +10,7 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, select
 
 from app.core.security import decrypt, encrypt
-from app.llms.router import API_PROTOCOLS, pick_model
+from app.llms.router import API_PROTOCOLS, API_PROTOCOLS_BY_PURPOSE, pick_model
 from app.models import ModelConfig, Project, UserOfficialConfigDefault
 
 
@@ -29,6 +29,10 @@ AUDIO_PARAMS = ("with_audio", "audio", "reference_voice")
 # pinned to one still resolves its capabilities.
 VIDEO_MODEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "gemini-omni-1.1-flash": {"provider": "gemini", "catalog": True, "qualities": ["720p", "1080p", "4K"], "aspectRatios": ["16:9", "9:16"], "promptExtend": False, "minDuration": 3, "maxDuration": 10, "maxReferenceImages": 1, "supportsFirstFrame": True, "audioDefault": False},
+    # Gemini Omni 1.2 Flash 官方规格：3–15s，最多 6 张参考图、最多 3 段参考视频（11–15s 时限 1 段），
+    # 支持首尾帧插值（3–10s），原生自带同步音频且不支持音频文件输入。
+    "gemini-omni-1.2-flash": {"provider": "gemini", "catalog": True, "supportsStartEndFrames": True, "qualities": ["720p", "1080p", "4K"], "aspectRatios": ["16:9", "9:16"], "promptExtend": False, "minDuration": 3, "maxDuration": 15, "maxReferenceImages": 6, "maxReferenceVideos": 3, "maxReferenceAudios": 0, "supportsFirstFrame": True, "supportsLastFrame": True, "audioDefault": False},
+    "omni1.2-flash": {"provider": "gemini", "catalog": False, "supportsStartEndFrames": True, "qualities": ["720p", "1080p", "4K"], "aspectRatios": ["16:9", "9:16"], "promptExtend": False, "minDuration": 3, "maxDuration": 15, "maxReferenceImages": 6, "maxReferenceVideos": 3, "maxReferenceAudios": 0, "supportsFirstFrame": True, "supportsLastFrame": True, "audioDefault": False},
     # Use the common 8-second image/text-to-video contract. Admins can override
     # capabilities for relay aliases; FPS/audio switches are not Developer API fields.
     "veo-3.1-generate-preview": {"provider": "gemini", "catalog": True, "qualities": ["720p", "1080p"], "aspectRatios": ["16:9", "9:16"], "promptExtend": False, "minDuration": 8, "maxDuration": 8, "maxReferenceImages": 1, "supportsFirstFrame": True},
@@ -67,6 +71,12 @@ def is_omni_video_model(model: str) -> bool:
     return model.strip().lower().startswith(("gemini-omni", "omni"))
 
 
+def is_omni_12_video_model(model: str) -> bool:
+    """识别 Gemini Omni 1.2 系列及其常见中转别名（支持最多 6 张参考图、3 段参考视频与首尾帧）。"""
+    normalized = model.strip().lower()
+    return is_omni_video_model(normalized) and "1.2" in normalized
+
+
 def default_video_capabilities(provider: str, model: str = "") -> dict[str, Any]:
     known = VIDEO_MODEL_CAPABILITIES.get(model.strip().lower())
     normalized_model = model.strip().lower()
@@ -86,7 +96,12 @@ def default_video_capabilities(provider: str, model: str = "") -> dict[str, Any]
             "supportsLastFrame": known.get("supportsLastFrame", supports_last_frame),
         }
     if normalize_provider(provider) == "gemini":
-        fallback = "gemini-omni-1.1-flash" if is_omni_video_model(model) else "veo-3.1-generate-preview"
+        if is_omni_12_video_model(model):
+            fallback = "gemini-omni-1.2-flash"
+        elif is_omni_video_model(model):
+            fallback = "gemini-omni-1.1-flash"
+        else:
+            fallback = "veo-3.1-generate-preview"
         return default_video_capabilities("gemini", fallback)
     if normalize_provider(provider) == "qwen":
         is_i2v = "-i2v" in model.lower()
@@ -377,27 +392,35 @@ def validate_config_fields(purpose: str, provider: str, model: str, base_url: st
         raise HTTPException(400, "general/script purpose requires modelSeries")
 
 
-def normalize_api_protocol(value: Any) -> str:
+def normalize_api_protocol(value: Any, purpose: str | None = None) -> str:
     if not isinstance(value, str) or value not in API_PROTOCOLS:
-        raise HTTPException(400, "apiProtocol must be one of auto/chat_completions/responses/anthropic/gemini")
+        raise HTTPException(400, f"unsupported apiProtocol: {value}")
+    if purpose is not None:
+        allowed = API_PROTOCOLS_BY_PURPOSE.get(purpose, frozenset({"auto"}))
+        if value not in allowed:
+            raise HTTPException(400, f"apiProtocol {value!r} is not supported for {purpose} purpose")
     return value
 
 
 def normalize_config_payload(payload: dict[str, Any], current: ModelConfig | None = None) -> dict[str, Any]:
     current_api_key = decrypt(current.encrypted_key) if current else ""
     purpose = normalize_purpose(str(payload.get("purpose", current.purpose if current else "")))
+    # 取消新增/改为「通用」用途；存量历史 general 记录在不改 purpose 的情况下仍允许启停或调价。
+    if purpose == "general" and (current is None or "purpose" in payload):
+        raise HTTPException(400, "general purpose is no longer supported; use script, image, video, or audio")
     provider = normalize_provider(str(payload.get("provider", current.provider if current else "")))
     base_url = normalize_base_url(str(payload.get("baseUrl", (current.base_url or "") if current else "")))
     model_value = payload.get("modelSeries") or payload.get("model") or ((current.model_name or "") if current else "")
     model = normalize_model(provider, str(model_value))
-    api_protocol = normalize_api_protocol(
-        payload.get("apiProtocol") if payload.get("apiProtocol") is not None else (current.api_protocol if current else "auto")
-    )
-    if purpose not in {"general", "script"}:
-        if payload.get("apiProtocol") is None and current and purpose != current.purpose:
-            api_protocol = "auto"
-        elif api_protocol != "auto":
-            raise HTTPException(400, "apiProtocol only applies to general/script purpose")
+    raw_protocol = payload.get("apiProtocol")
+    if raw_protocol is None:
+        inherited = current.api_protocol if current else "auto"
+        # 切换用途且未显式传 apiProtocol 时，若旧协议不适用于新用途则回退 auto。
+        if current and purpose != current.purpose and inherited not in API_PROTOCOLS_BY_PURPOSE.get(purpose, frozenset({"auto"})):
+            inherited = "auto"
+        api_protocol = normalize_api_protocol(inherited, purpose)
+    else:
+        api_protocol = normalize_api_protocol(raw_protocol, purpose)
     if "apiKey" in payload:
         api_key = str(payload["apiKey"]).strip()
     elif current:

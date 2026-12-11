@@ -191,6 +191,7 @@ async def _generate_scene_image(project_id: str, scene: dict[str, Any], config: 
                 references,
                 base_url=config.get("baseUrl", ""),
                 provider=config["provider"],
+                api_protocol=config.get("apiProtocol", "auto"),
             )
         else:
             image = await models.generate_image(
@@ -199,6 +200,7 @@ async def _generate_scene_image(project_id: str, scene: dict[str, Any], config: 
                 build_image_prompt(scene),
                 base_url=config.get("baseUrl", ""),
                 provider=config["provider"],
+                api_protocol=config.get("apiProtocol", "auto"),
             )
         record_usage(user_id, config, "storyboard_image", started_at, quantity=1)
         image_path = persist_scene_image(project_id, scene_id, image.data, image.format)
@@ -526,6 +528,7 @@ async def _generate_scene_video(
             first_frame=first_frame_media,
             last_frame=last_frame_media,
             base_url=config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
         record_usage(user_id, config, "scene_video", started_at, quantity=duration)
         video_path = store_artifact("projects", project_id, f"{scene_id}.{result.format}", result.data)

@@ -98,6 +98,7 @@ async def generate_video_route(payload: dict[str, Any], user_id: int = Depends(c
             reference_videos=reference_videos,
             reference_audios=reference_audios,
             base_url=config.get("baseUrl", ""),
+            api_protocol=config.get("apiProtocol", "auto"),
         )
     except Exception as exc:
         raise HTTPException(502, "AI 视频生成失败：" + str(exc)[:220]) from exc

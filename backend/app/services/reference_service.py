@@ -372,6 +372,7 @@ async def draw_reference(
             prompt,
             base_url=config.get("baseUrl", ""),
             provider=config["provider"],
+            api_protocol=config.get("apiProtocol", "auto"),
             **options,
         )
     except Exception as exc:

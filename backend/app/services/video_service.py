@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -14,8 +15,8 @@ import httpx
 from dashscope.aigc.video_synthesis import VideoSynthesis
 from dashscope.utils.oss_utils import OssUtils
 
-from app.llms.router import is_native_dashscope_host
-from app.services.config_service import is_omni_video_model, normalize_provider
+from app.llms.router import VIDEO_API_PROTOCOLS, _resolve_relay_image_url, is_native_dashscope_host
+from app.services.config_service import is_omni_12_video_model, is_omni_video_model, normalize_provider
 
 
 DOUBAO_VIDEO_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
@@ -361,6 +362,11 @@ async def _generate_relay_video(
     reference: dict[str, Any] | None,
     base_url: str,
     provider_label: str = "Gemini",
+    *,
+    references: list[dict[str, Any]] | None = None,
+    reference_videos: list[dict[str, Any]] | None = None,
+    first_frame: dict[str, Any] | None = None,
+    last_frame: dict[str, Any] | None = None,
 ) -> VideoResult:
     """Sub API / New API video tasks, including the older unified task route."""
     base = base_url.strip().rstrip("/")
@@ -383,19 +389,32 @@ async def _generate_relay_video(
         if height:
             width = height * 16 // 9
             payload["size"] = f"{height}x{width}" if settings.ratio == "9:16" else f"{width}x{height}"
+    all_images: list[dict[str, Any]] = []
+    if first_frame:
+        all_images.append(first_frame)
+    if references:
+        all_images.extend(references)
+    elif reference and not first_frame:
+        all_images.append(reference)
+    if last_frame:
+        all_images.append(last_frame)
     async with httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True) as client:
-        if reference:
-            url = external_media_url(reference)
+        encoded_images: list[str] = []
+        for item in all_images:
+            url = external_media_url(item)
             if url:
                 image_response = await client.get(url)
                 image_response.raise_for_status()
-                reference = {"data": "data:" + image_response.headers.get("content-type", "image/jpeg").split(";", 1)[0] + ";base64," + base64.b64encode(image_response.content).decode("ascii")}
-            data, mime_type = parse_reference(reference)
-            image = f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}"
-            # New API consumes `images`; compatible gateways also accept `image`.
-            payload["images"] = [image]
-            payload["image"] = image
-            payload["input_reference"] = image
+                item = {"data": "data:" + image_response.headers.get("content-type", "image/jpeg").split(";", 1)[0] + ";base64," + base64.b64encode(image_response.content).decode("ascii")}
+            data, mime_type = parse_reference(item)
+            encoded_images.append(f"data:{mime_type};base64,{base64.b64encode(data).decode('ascii')}")
+        if encoded_images:
+            # New API consumes `images`; compatible gateways also accept `image` / `input_reference`.
+            payload["images"] = encoded_images
+            payload["image"] = encoded_images[0]
+            payload["input_reference"] = encoded_images[0]
+        if reference_videos:
+            payload["videos"] = [media_data_url(video, "video") for video in reference_videos]
 
         endpoint = f"{base}/videos"
         response = await client.post(endpoint, headers=headers, json=payload)
@@ -573,6 +592,8 @@ async def _generate_gemini_video(
     duration: int,
     reference: dict[str, Any] | None,
     base_url: str,
+    *,
+    force_native: bool = False,
 ) -> VideoResult:
     """Veo on Gemini Developer API (`v1beta` predictLongRunning + operations + file download).
 
@@ -580,7 +601,7 @@ async def _generate_gemini_video(
     `google-genai` 3.x restricts that SDK helper to Vertex / Enterprise mode and
     rejects Gemini Developer API clients before any network request.
     """
-    if not is_native_gemini_video_url(base_url):
+    if not force_native and not is_native_gemini_video_url(base_url):
         return await _generate_relay_video(api_key, model, prompt, settings, quality, duration, reference, base_url)
     base = gemini_video_base_url(base_url) + "/v1beta"
     headers = {"x-goog-api-key": api_key.strip()}
@@ -684,6 +705,84 @@ async def _generate_gemini_video(
         raise TimeoutError("Gemini video generation timed out") from exc
 
 
+def _validate_omni_media_rules(
+    model: str,
+    duration: int,
+    references: list[dict[str, Any]],
+    reference_videos: list[dict[str, Any]],
+    reference_audios: list[dict[str, Any]],
+    first_frame: dict[str, Any] | None,
+    last_frame: dict[str, Any] | None,
+) -> None:
+    """按 Gemini Omni 1.1 / 1.2 官方媒体上限校验输入，避免无效请求浪费配额。"""
+    if reference_audios:
+        raise ValueError("Gemini Omni video does not support reference audio files")
+    if is_omni_12_video_model(model):
+        if not 3 <= duration <= 15:
+            raise ValueError("Gemini Omni 1.2 video duration must be between 3 and 15 seconds")
+        if len(references) > 6:
+            raise ValueError("Gemini Omni 1.2 accepts at most 6 reference images")
+        if first_frame and last_frame and duration > 10:
+            raise ValueError("Gemini Omni 1.2 first/last frame interpolation supports 3–10 seconds")
+        max_videos = 1 if duration > 10 else 3
+        if len(reference_videos) > max_videos:
+            raise ValueError(
+                f"Gemini Omni 1.2 accepts at most {max_videos} reference video(s) for {duration}s generation"
+            )
+        return
+    # Omni 1.1 保持单图/单首帧且不支持尾帧与参考视频
+    if not 3 <= duration <= 10:
+        raise ValueError("Gemini Omni 1.1 video duration must be between 3 and 10 seconds")
+    if len(references) > 1 or (first_frame and references):
+        raise ValueError("Gemini video accepts one reference image or one first frame")
+    if last_frame or reference_videos:
+        raise ValueError("Gemini video task adapter does not support last frames, reference videos, or reference audio")
+
+
+async def _load_inline_media(client: httpx.AsyncClient, item: dict[str, Any], kind: str) -> tuple[bytes, str]:
+    """将参考图或参考视频（支持外部 URL 或 data URL）加载为内联二进制与 MIME 类型。"""
+    url = external_media_url(item)
+    if url:
+        response = await client.get(url, follow_redirects=True)
+        response.raise_for_status()
+        default_mime = "image/jpeg" if kind == "image" else "video/mp4"
+        mime = response.headers.get("content-type", default_mime).split(";", 1)[0].strip().lower() or default_mime
+        item = {"data": f"data:{mime};base64,{base64.b64encode(response.content).decode('ascii')}"}
+    if kind == "image":
+        return parse_reference(item)
+    data, mime_type, _ = parse_media(item, {"video/mp4", "video/quicktime", "video/webm"}, MAX_MEDIA_BYTES)
+    return data, mime_type
+
+
+def _build_omni_role_headers(
+    first_frame: dict[str, Any] | None,
+    last_frame: dict[str, Any] | None,
+    references: list[dict[str, Any]],
+    reference_videos: list[dict[str, Any]],
+) -> list[str]:
+    """按输入顺序生成 Gemini Omni Interactions 的 [# Sources ...] 与 [# References ...] 角色标记。"""
+    sources: list[str] = []
+    refs: list[str] = []
+    image_idx = 0
+    if first_frame:
+        image_idx += 1
+        sources.append(f"<FIRST_FRAME>@Image{image_idx}")
+    if last_frame:
+        image_idx += 1
+        sources.append(f"<LAST_FRAME>@Image{image_idx}")
+    for ref_idx in range(len(references)):
+        image_idx += 1
+        refs.append(f"<IMAGE_REF_{ref_idx}>@Image{image_idx}")
+    for vid_idx in range(len(reference_videos)):
+        refs.append(f"<VIDEO_REF_{vid_idx}>@Video{vid_idx + 1}")
+    headers: list[str] = []
+    if sources:
+        headers.append(f"[# Sources {' '.join(sources)}]")
+    if refs:
+        headers.append(f"[# References {' '.join(refs)}]")
+    return headers
+
+
 async def _generate_omni_video(
     api_key: str,
     model: str,
@@ -691,16 +790,25 @@ async def _generate_omni_video(
     settings: VideoSettings | None,
     quality: str | None,
     duration: int,
-    reference: dict[str, Any] | None,
+    references: list[dict[str, Any]] | None,
     base_url: str,
     *,
-    first_frame: bool = False,
+    reference_videos: list[dict[str, Any]] | None = None,
+    reference_audios: list[dict[str, Any]] | None = None,
+    first_frame: dict[str, Any] | None = None,
+    last_frame: dict[str, Any] | None = None,
+    force_native: bool = False,
 ) -> VideoResult:
     """Omni uses Interactions on Google and video tasks on compatible gateways."""
-    if not is_native_gemini_video_url(base_url):
-        return await _generate_relay_video(api_key, model, prompt, settings, quality, duration, reference, base_url, "Gemini Omni")
-    if not 3 <= duration <= 10:
-        raise ValueError("Gemini Omni video duration must be between 3 and 10 seconds")
+    references = references or []
+    reference_videos = reference_videos or []
+    reference_audios = reference_audios or []
+    _validate_omni_media_rules(model, duration, references, reference_videos, reference_audios, first_frame, last_frame)
+    if not force_native and not is_native_gemini_video_url(base_url):
+        return await _generate_relay_video(
+            api_key, model, prompt, settings, quality, duration, None, base_url, "Gemini Omni",
+            references=references, reference_videos=reference_videos, first_frame=first_frame, last_frame=last_frame,
+        )
     if quality and quality.lower() not in {"720p", "1080p", "4k"}:
         raise ValueError("Gemini Omni video quality must be 720p, 1080p, or 4K")
     base = gemini_video_base_url(base_url) + "/v1beta"
@@ -712,21 +820,20 @@ async def _generate_omni_video(
         response_format["resolution"] = quality.lower()
     try:
         async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), httpx.AsyncClient(timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=False) as client:
-            inputs: str | list[dict[str, Any]] = prompt
-            if reference:
-                url = external_media_url(reference)
-                if url:
-                    image_response = await client.get(url, follow_redirects=True)
-                    image_response.raise_for_status()
-                    reference = {"data": "data:" + image_response.headers.get("content-type", "image/jpeg").split(";", 1)[0] + ";base64," + base64.b64encode(image_response.content).decode("ascii")}
-                data, mime_type = parse_reference(reference)
-                # A reference and an explicit first frame have different roles in
-                # Omni. Only the frame slot pins the opening shot.
-                role = "[# Sources <FIRST_FRAME>@Image1]" if first_frame else "[# References <IMAGE_REF_0>@Image1]"
-                inputs = [
-                    {"type": "image", "mime_type": mime_type, "data": base64.b64encode(data).decode("ascii")},
-                    {"type": "text", "text": f"{role}\n{prompt}"},
+            media_parts: list[dict[str, Any]] = []
+            for img_item in ([first_frame] if first_frame else []) + ([last_frame] if last_frame else []) + references:
+                data, mime_type = await _load_inline_media(client, img_item, "image")
+                media_parts.append({"type": "image", "mime_type": mime_type, "data": base64.b64encode(data).decode("ascii")})
+            for vid_item in reference_videos:
+                data, mime_type = await _load_inline_media(client, vid_item, "video")
+                media_parts.append({"type": "video", "mime_type": mime_type, "data": base64.b64encode(data).decode("ascii")})
+            if media_parts:
+                role_headers = _build_omni_role_headers(first_frame, last_frame, references, reference_videos)
+                inputs: str | list[dict[str, Any]] = media_parts + [
+                    {"type": "text", "text": "\n".join([*role_headers, prompt])},
                 ]
+            else:
+                inputs = prompt
             # Use REST: the installed Gen AI SDK's VideoResponseFormat lacks the
             # documented resolution field and can discard it during serialization.
             response = await client.post(f"{base}/interactions", headers=headers, json={
@@ -1236,6 +1343,168 @@ async def _generate_sand_video(
         raise TimeoutError("MAGI-2 video generation timed out")
 
 
+def _extract_video_from_chat_text(text: str) -> tuple[str | None, str | None]:
+    """从 Chat Completions 流式/非流式正文中提取视频 data URL 或下载链接。"""
+    data_match = re.search(r"data:(video/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)", text)
+    if data_match:
+        return data_match.group(1).lower(), re.sub(r"\s+", "", data_match.group(2))
+
+    # 优先匹配 <video>/<source> 标签与 Markdown 链接中的 HTTP(S) 视频地址。
+    tag_match = re.search(r"<(?:video|source)\b[^>]*\bsrc=[\"'](https?://[^\"'\s>]+)[\"']", text, re.IGNORECASE)
+    if tag_match:
+        return None, tag_match.group(1)
+
+    md_links = re.findall(r"\[[^\]]*\]\((https?://[^)\s]+)\)", text)
+    bare_links = re.findall(r"https?://[^\s\"'<>)\]]+", text)
+    candidates = md_links + [link for link in bare_links if link not in md_links]
+    if not candidates:
+        return None, None
+    for candidate in candidates:
+        lower = candidate.lower()
+        if any(ext in lower for ext in (".mp4", ".webm", ".mov", "video", "/tmp/")):
+            return None, candidate
+    return None, candidates[0]
+
+
+async def _generate_chat_completions_video(
+    api_key: str,
+    model: str,
+    prompt: str,
+    settings: VideoSettings | None,
+    quality: str | None,
+    duration: int,
+    references: list[dict[str, Any]] | None,
+    base_url: str,
+    *,
+    reference_videos: list[dict[str, Any]] | None = None,
+    reference_audios: list[dict[str, Any]] | None = None,
+    first_frame: dict[str, Any] | None = None,
+    last_frame: dict[str, Any] | None = None,
+) -> VideoResult:
+    """通过 OpenAI Chat Completions 流式接口（POST /v1/chat/completions, stream: true）生成视频。
+
+    兼容如 New API 的 omni1.2-flash 渠道：使用 generationConfig.videoConfig.durationSeconds 传时长，
+    透传多张参考图、首尾帧及参考视频，并通过 SSE 持续接收进度并在结束时提取生成的视频链接或 base64 数据。
+    """
+    references = references or []
+    reference_videos = reference_videos or []
+    reference_audios = reference_audios or []
+    if is_omni_video_model(model):
+        _validate_omni_media_rules(model, duration, references, reference_videos, reference_audios, first_frame, last_frame)
+
+    base = base_url.strip().rstrip("/")
+    if not base:
+        raise ValueError("chat_completions video protocol requires baseUrl")
+    endpoint = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+
+    ordered_images = ([first_frame] if first_frame else []) + ([last_frame] if last_frame else []) + references
+    if ordered_images or reference_videos:
+        # 对 Omni 模型附带角色标记，让中转上游能区分首尾帧、参考图与参考视频。
+        prompt_text = prompt
+        if is_omni_video_model(model) and (first_frame or last_frame or reference_videos):
+            role_headers = _build_omni_role_headers(first_frame, last_frame, references, reference_videos)
+            if role_headers:
+                prompt_text = "\n".join([*role_headers, prompt])
+        parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        for item in ordered_images:
+            parts.append({"type": "image_url", "image_url": {"url": media_data_url(item, "image")}})
+        for video_item in reference_videos:
+            parts.append({"type": "video_url", "video_url": {"url": media_data_url(video_item, "video")}})
+        user_content: Any = parts
+    else:
+        user_content = prompt
+
+    video_cfg: dict[str, Any] = {"durationSeconds": int(duration)}
+    if settings and settings.ratio:
+        video_cfg["aspectRatio"] = settings.ratio
+    if quality:
+        video_cfg["resolution"] = str(quality)
+
+    payload: dict[str, Any] = {
+        "model": model.strip(),
+        "stream": True,
+        "messages": [{"role": "user", "content": user_content}],
+        "generationConfig": {"videoConfig": video_cfg},
+    }
+    headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
+
+    chunks: list[str] = []
+    try:
+        async with asyncio.timeout(GENERATION_TIMEOUT_SECONDS), httpx.AsyncClient(
+            timeout=GENERATION_TIMEOUT_SECONDS, follow_redirects=True
+        ) as client:
+            async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
+                if response.status_code >= 400:
+                    body_bytes = await response.aread()
+                    raise ValueError(f"provider status {response.status_code}: {body_bytes.decode('utf-8', errors='replace').strip()[:220]}")
+                content_type = response.headers.get("content-type", "").lower()
+                if "text/event-stream" in content_type:
+                    async for line in response.aiter_lines():
+                        stripped = line.strip()
+                        if not stripped.startswith("data:"):
+                            continue
+                        data_str = stripped[5:].strip()
+                        if not data_str or data_str == "[DONE]":
+                            continue
+                        try:
+                            event = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(event, dict) and event.get("error"):
+                            err = event["error"]
+                            detail = err.get("message") if isinstance(err, dict) else str(err)
+                            raise ValueError(f"video stream error: {str(detail)[:220]}")
+                        for choice in (event.get("choices") or []) if isinstance(event, dict) else []:
+                            if not isinstance(choice, dict):
+                                continue
+                            delta = choice.get("delta") or choice.get("message") or {}
+                            if isinstance(delta, dict):
+                                part = delta.get("content")
+                                if isinstance(part, str) and part:
+                                    chunks.append(part)
+                                elif isinstance(part, list):
+                                    for item in part:
+                                        if isinstance(item, dict) and item.get("text"):
+                                            chunks.append(str(item["text"]))
+                else:
+                    body = json.loads((await response.aread()).decode("utf-8", errors="replace"))
+                    for choice in (body.get("choices") or []) if isinstance(body, dict) else []:
+                        if not isinstance(choice, dict):
+                            continue
+                        message = choice.get("message") or {}
+                        if isinstance(message, dict) and isinstance(message.get("content"), str):
+                            chunks.append(message["content"])
+
+            full_text = "".join(chunks)
+            mime_from_data, video_target = _extract_video_from_chat_text(full_text)
+            if mime_from_data and video_target:
+                video_bytes = base64.b64decode(video_target)
+                ext = "webm" if "webm" in mime_from_data else "mov" if "quicktime" in mime_from_data else "mp4"
+                return VideoResult(data=video_bytes, format=ext)
+            if not video_target:
+                raise ValueError(f"chat completions video response contained no video URL: {full_text.strip()[:160]}")
+
+            download_url, parsed = _resolve_relay_image_url(video_target, base)
+            video_response = await client.get(download_url)
+            video_response.raise_for_status()
+            if not video_response.content:
+                raise ValueError("video URL returned an empty body")
+            dl_mime = video_response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            head = video_response.content[:64].lstrip().lower()
+            if (dl_mime and dl_mime.startswith("text/")) or head.startswith((b"<!doctype html", b"<html", b"{")):
+                raise ValueError(
+                    f"video download returned non-video content ({dl_mime or 'unknown'}) from {parsed.hostname}{parsed.path}"
+                )
+            ext = "webm" if "webm" in dl_mime else "mov" if "quicktime" in dl_mime else "mp4"
+            return VideoResult(data=video_response.content, format=ext)
+    except TimeoutError as exc:
+        raise ValueError("video generation timed out") from exc
+    except httpx.HTTPStatusError as exc:
+        raise ValueError(f"video download status {exc.response.status_code}") from exc
+    except httpx.HTTPError as exc:
+        raise ValueError(f"provider connection failed (host={urlparse(endpoint).hostname}): {exc}") from exc
+
+
 async def generate_video(
     provider: str,
     api_key: str,
@@ -1255,11 +1524,67 @@ async def generate_video(
     output_audio: bool | None = None,
     first_frame: dict[str, Any] | None = None,
     last_frame: dict[str, Any] | None = None,
+    api_protocol: str = "auto",
 ) -> VideoResult:
     provider = normalize_provider(provider)
+    if api_protocol not in VIDEO_API_PROTOCOLS:
+        raise ValueError(f"unsupported video api_protocol: {api_protocol}")
     references = references or []
     reference_videos = reference_videos or ([reference_video] if reference_video else [])
     reference_audios = reference_audios or ([driving_audio] if driving_audio else [])
+    reference = references[0] if references else None
+
+    # 显式指定视频调用协议时优先按协议分发，不再依赖供应商与 Base URL 推断。
+    if api_protocol == "chat_completions":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_chat_completions_video(
+            api_key, model, prompt, settings, quality, duration, references, base_url,
+            reference_videos=reference_videos, reference_audios=reference_audios,
+            first_frame=first_frame, last_frame=last_frame,
+        )
+    if api_protocol == "openai_videos":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_relay_video(
+            api_key, model, prompt, settings, quality, duration, None, base_url,
+            references=references, reference_videos=reference_videos,
+            first_frame=first_frame, last_frame=last_frame,
+        )
+    if api_protocol == "dashscope":
+        return await _generate_qwen_video(
+            api_key, model, prompt, quality or "", duration, prompt_extend, references, reference_videos, reference_audios, base_url,
+            aspect_ratio, output_audio, first_frame, last_frame,
+        )
+    if api_protocol == "xai":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_grok_video(
+            api_key, model, prompt, settings, quality, duration, references, base_url, output_audio, first_frame, last_frame,
+        )
+    if api_protocol == "sand":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_sand_video(
+            api_key, model, prompt, settings, quality, duration, prompt_extend, references, reference_videos, reference_audios,
+            base_url, output_audio, first_frame, last_frame,
+        )
+    if api_protocol == "ark":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_doubao_video(
+            api_key, model, prompt, settings, quality, fps, duration, reference, base_url, output_audio,
+            references[1:], reference_videos, reference_audios, first_frame, last_frame,
+        )
+    if api_protocol == "gemini_interactions":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_omni_video(
+            api_key, model, prompt, settings, quality, duration, references, base_url,
+            reference_videos=reference_videos, reference_audios=reference_audios,
+            first_frame=first_frame, last_frame=last_frame, force_native=True,
+        )
+    if api_protocol == "gemini_veo":
+        settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
+        return await _generate_gemini_video(
+            api_key, model, prompt, settings, quality, fps, duration, first_frame or reference,
+            base_url, force_native=True,
+        )
+
     if provider == "qwen":
         return await _generate_qwen_video(
             api_key, model, prompt, quality or "", duration, prompt_extend, references, reference_videos, reference_audios, base_url,
@@ -1276,7 +1601,6 @@ async def generate_video(
             api_key, model, prompt, settings, quality, duration, prompt_extend, references, reference_videos, reference_audios,
             base_url, output_audio, first_frame, last_frame,
         )
-    reference = references[0] if references else None
     settings = resolve_video_settings(provider, aspect_ratio, quality) if aspect_ratio else None
     if provider == "doubao":
         return await _generate_doubao_video(
@@ -1284,16 +1608,17 @@ async def generate_video(
             references[1:], reference_videos, reference_audios, first_frame, last_frame,
         )
     if provider == "gemini":
-        if len(references) > 1 or (first_frame and references):
-            raise ValueError("Gemini video accepts one reference image or one first frame")
-        if last_frame or reference_videos or reference_audios:
-            raise ValueError("Gemini video task adapter does not support last frames, reference videos, or reference audio")
         if is_omni_video_model(model):
             if settings and settings.ratio not in {"16:9", "9:16"}:
                 raise ValueError("Gemini Omni video only supports 16:9 or 9:16 output")
             return await _generate_omni_video(
-                api_key, model, prompt, settings, quality, duration, first_frame or reference,
-                base_url, first_frame=bool(first_frame),
+                api_key, model, prompt, settings, quality, duration, references, base_url,
+                reference_videos=reference_videos, reference_audios=reference_audios,
+                first_frame=first_frame, last_frame=last_frame,
             )
+        if len(references) > 1 or (first_frame and references):
+            raise ValueError("Gemini video accepts one reference image or one first frame")
+        if last_frame or reference_videos or reference_audios:
+            raise ValueError("Gemini video task adapter does not support last frames, reference videos, or reference audio")
         return await _generate_gemini_video(api_key, model, prompt, settings, quality, fps, duration, first_frame or reference, base_url)
     raise ValueError(f"unsupported video provider: {provider}")
